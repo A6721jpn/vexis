@@ -15,7 +15,7 @@ class MeshGenConfig:
     core_radial_layers: int = 0     # 0=auto; otherwise explicit radial layers in O-grid block
     radial_mapping_beta: float = 2.0  # currently unused (kept for forward compatibility)
     merge_decimals: int = 5            # for merge_duplicate_points
-    output_format: str = "inp"         # Output format for intermediate mesh
+    output_format: str = "vtk"         # Output format for intermediate mesh
 
     @staticmethod
     def from_yaml(path: str) -> "MeshGenConfig":

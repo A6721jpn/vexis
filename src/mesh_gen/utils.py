@@ -500,6 +500,17 @@ def _build_output_meshio(mesh: fe.Mesh, element_order: int, tmp_base: str) -> me
                 os.remove(p)
 
 
+def save_generated_mesh(mesh, output_path: str, cfg) -> None:
+    """Share a single elevation across the primary file, Gmsh and optional Abaqus."""
+    base, ext = os.path.splitext(output_path)
+    outputs = [output_path]
+    if ext.lower() != ".msh":
+        outputs.append(base + ".msh")
+    if cfg.output_format == "inp" and ext.lower() != ".inp":
+        outputs.append(base + ".inp")
+    save_mesh_outputs(mesh, outputs, element_order=int(cfg.mesh_dimension))
+
+
 def save_mesh_outputs(
     mesh: fe.Mesh, output_paths: Sequence[str], element_order: int
 ) -> None:
@@ -521,6 +532,8 @@ def save_mesh_outputs(
         ext = os.path.splitext(output_path)[1].lower()
         if ext == ".msh":
             meshio.write(output_path, out_mesh, file_format="gmsh22", binary=False)
+        elif ext == ".inp":
+            meshio.write(output_path, out_mesh, file_format="abaqus")
         elif ext == ".vtk":
             meshio.write(output_path, out_mesh, binary=True)
         else:

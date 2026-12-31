@@ -16,7 +16,7 @@ from .utils import (
     snap_interface_nodes_by_theta_layers,
     stitch_core_ring_conformal,
     _snap_near_axis_points,
-    save_mesh_outputs,
+    save_generated_mesh,
 )
 
 
@@ -189,13 +189,7 @@ def generate_adaptive_mesh(
 
     print(f"Final mesh: nodes={len(merged.points)}, elements={len(merged.cells)}")
 
-    # 7 & 8) Elevate once and save both primary output (.vtk) and .msh
-    msh_output = os.path.splitext(output_path)[0] + ".msh"
-    outputs = [output_path]
-    if msh_output != output_path:
-        print(f"Adding .msh version: {msh_output}")
-        outputs.append(msh_output)
-    save_mesh_outputs(merged, outputs, element_order=int(cfg.mesh_dimension))
+    save_generated_mesh(merged, output_path, cfg)
 
 
 if __name__ == "__main__":

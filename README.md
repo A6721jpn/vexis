@@ -128,3 +128,21 @@ For more detailed information, please refer to the following documents:
 *Vexis is currently optimized for rubber keycap buckling analysis.*
 
 Copyright (c) 2024-2026 A.O.
+
+### Optional mesh exports and experimental meshing
+
+The standard engine writes binary VTK and ASCII MSH. To also write an Abaqus
+mesh with the same basename, set `mesh.output_format` to `"inp"` in
+`config/config.yaml`. Existing configs with this value enable the extra export.
+All three formats share one mesh elevation. The INP contains mesh data only.
+
+For STEP healing and singular node diagnostics, run the
+[experimental engine](src/mesh_gen_experimental/README.md) separately:
+
+```sh
+python -m src.mesh_gen_experimental.main config/config_mesh_experimental.yaml input/sample.step -o temp/exp_mesh.vtk
+```
+
+Leave `analysis.febio_path` empty to prefer `solver/febio4.exe`, followed by
+`FEBIO_PATH` and the FEBioStudio installation. Set an explicit executable
+path to override the bundled solver.

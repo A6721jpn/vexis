@@ -50,30 +50,29 @@ def get_solver_status():
         - ("External", True) if external solver exists
         - ("Solver Not Found", False) if no solver found
     """
-    bundled_path = os.path.join(BASE_DIR, "solver", "febio4.exe")
-    if os.path.exists(bundled_path):
-        return ("Embedded", True)
+    from src.config_loader import _resolve_relative_path
 
     config_path = os.path.join(BASE_DIR, "config", "config.yaml")
-    if os.path.exists(config_path):
-        try:
-            config = _load_yaml_fast(config_path)
-            analysis = config.get("analysis", {})
-            febio_path = analysis.get("febio_path")
-            if febio_path and os.path.exists(febio_path):
-                return ("External", True)
-        except Exception:
-            pass
+    try:
+        path = _load_yaml_fast(config_path).get("analysis", {}).get("febio_path")
+        if path:
+            path = _resolve_relative_path(path, os.path.dirname(config_path), BASE_DIR)
+    except (OSError, yaml.YAMLError, AttributeError, TypeError):
+        path = None
+    candidates = _solver_candidates(path)
+    if not candidates:
+        return ("Solver Not Found", False)
+    return ("Embedded" if candidates[0] == _bundled_solver() else "External", True)
 
-    env_path = os.environ.get("FEBIO_PATH")
-    if env_path and os.path.exists(env_path):
-        return ("External", True)
 
-    system_path = r"C:\Program Files\FEBioStudio\bin\febio4.exe"
-    if os.path.exists(system_path):
-        return ("External", True)
+def _bundled_solver():
+    return os.path.join(BASE_DIR, "solver", "febio4.exe")
 
-    return ("Solver Not Found", False)
+
+def _solver_candidates(override=None):
+    paths = (override, _bundled_solver(), os.environ.get("FEBIO_PATH"),
+             r"C:\Program Files\FEBioStudio\bin\febio4.exe")
+    return [p for p in dict.fromkeys(paths) if p and os.path.isfile(p)]
 
 
 @contextlib.contextmanager
@@ -367,32 +366,7 @@ def run_solver_and_extract(
         env["MKL_NUM_THREADS"] = t_str
         env["MKL_DYNAMIC"] = "FALSE"
 
-    # Priority list of solver candidates
-    solver_candidates = []
-
-    bundled_path = os.path.join(BASE_DIR, "solver", "febio4.exe")
-    solver_candidates.append(bundled_path)
-
-    if febio_exe and febio_exe not in solver_candidates:
-        solver_candidates.append(febio_exe)
-
-    if os.environ.get("FEBIO_PATH"):
-        env_path = os.environ["FEBIO_PATH"]
-        if env_path not in solver_candidates:
-            solver_candidates.append(env_path)
-
-    system_path = r"C:\Program Files\FEBioStudio\bin\febio4.exe"
-    if system_path not in solver_candidates:
-        solver_candidates.append(system_path)
-
-    valid_candidates = [p for p in solver_candidates if os.path.exists(p)]
-    if not valid_candidates and os.path.exists(system_path):
-        valid_candidates = [system_path]
-    elif not valid_candidates:
-        valid_candidates = [bundled_path]
-
-    valid_candidates = list(dict.fromkeys(valid_candidates))
-
+    valid_candidates = _solver_candidates(febio_exe) or [_bundled_solver()]
     total_time = _get_simulation_total_time(feb_path)
 
     solver_bar = None

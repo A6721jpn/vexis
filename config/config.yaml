@@ -9,7 +9,7 @@ mesh:
   revolve_layers: 14       # Number of elements in circumferential direction
   mesh_size: 0.32           # Global mesh size target (mm) - Paper experiment
   mesh_dimension: 2        # Element Order: 1=Linear(Hex8), 2=Quadratic(Hex20)
-  output_format: "inp"     # Output format for intermediate mesh
+  output_format: "vtk"     # Set to "inp" to also export Abaqus alongside VTK and MSH
   
   # Adaptive Meshing (Structured Core)
   ogrid_core_ratio: 0.12   # Radius ratio for the central structured core
@@ -19,7 +19,7 @@ mesh:
 
 analysis:
   # FEBio Solver Simulation Settings
-  febio_path: "C:/Program Files/FEBioStudio/bin/febio4.exe" # Fallback solver path (Use forward slashes for YAML)
+  febio_path: ""          # Defaults to solver/febio4.exe. Set a path to override.
   template_feb: "template2.feb"
   material_name: "Ogden_Rubber_v1" # Reference to material.yaml (From Remote)
   total_stroke: 1.0        # Total depression distance (mm). 
