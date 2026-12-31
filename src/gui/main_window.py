@@ -28,6 +28,8 @@ from src.gui.panels.result_viewer import ResultViewer
 from src.gui.about_dialog import AboutDialog
 from src.utils.sleep_manager import prevent_sleep, allow_sleep
 
+_NAT_SORT_RE = re.compile(r"([0-9]+)")
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -48,17 +50,13 @@ class MainWindow(QMainWindow):
 
         self.root_dir = root_dir
 
-        # Set window icon (Delegated to QApplication in gui_main.py)
-        # icon_path = os.path.join(root_dir, "icon.ico")
-        # if os.path.exists(icon_path):
-        #     self.setWindowIcon(QIcon(icon_path))
-
         self.input_dir = os.path.join(root_dir, "input")
         self.temp_dir = os.path.join(root_dir, "temp")
         self.result_dir = os.path.join(root_dir, "results")
         self.config_path = os.path.join(root_dir, "config", "config.yaml")
 
         self.jobs = {}  # id -> JobItem
+        self._list_items_by_id = {}  # id -> QListWidgetItem for O(1) status updates
 
         # Components
         self.job_manager = JobManager(
@@ -312,24 +310,20 @@ class MainWindow(QMainWindow):
 
     @Slot(str, JobStatus)
     def _on_job_status_changed(self, job_id, status):
-        for i in range(self.job_list_widget.count()):
-            item = self.job_list_widget.item(i)
-            if item.data(Qt.UserRole) == job_id:
-                job = self.jobs[job_id]
-                item.setText(f"{job.name} [{job.display_status()}]")
-                break
+        item = self._list_items_by_id.get(job_id)
+        job = self.jobs.get(job_id)
+        if item is not None and job is not None:
+            item.setText(f"{job.name} [{job.display_status()}]")
 
         # Update batch progress
         self._update_batch_progress()
 
-        if status == JobStatus.ERROR:
-            job = self.jobs[job_id]
+        if status == JobStatus.ERROR and job is not None:
             err_msg = getattr(job, "error_message", "Unknown Error")
             QMessageBox.critical(
                 self, "Analysis Error", f"Job '{job.name}' Failed.\n\nError: {err_msg}"
             )
-        elif status == JobStatus.STOPPED:
-            job = self.jobs[job_id]
+        elif status == JobStatus.STOPPED and job is not None:
             QMessageBox.information(
                 self, "Analysis Stopped", f"Job '{job.name}' was stopped by user."
             )
@@ -346,9 +340,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str, str)
     def _on_job_log_added(self, job_id, line):
-        if (
-            self._get_current_job_id() == job_id
-        ):  # Corrected from 'current_job_id' to 'self._get_current_job_id()'
+        if self._get_current_job_id() == job_id:
             self.progress_panel.append_log(line)
 
     @Slot()
@@ -363,11 +355,8 @@ class MainWindow(QMainWindow):
             self.batch_status.setText("0 / 0 completed")
             return
 
-        completed = sum(
-            1
-            for j in self.jobs.values()
-            if j.status in [JobStatus.COMPLETED, JobStatus.ERROR, JobStatus.SKIPPED]
-        )
+        done_states = (JobStatus.COMPLETED, JobStatus.ERROR, JobStatus.SKIPPED)
+        completed = sum(1 for j in self.jobs.values() if j.status in done_states)
         percent = int((completed / total) * 100)
         self.batch_progress.setValue(percent)
         self.batch_status.setText(f"{completed} / {total} completed")
@@ -377,19 +366,21 @@ class MainWindow(QMainWindow):
         self.job_list_widget.setUpdatesEnabled(False)
         self.job_list_widget.blockSignals(True)
         self.job_list_widget.clear()
+        self._list_items_by_id.clear()
 
-        def natural_sort_key(s):
+        def natural_sort_key(j):
             return [
                 int(text) if text.isdigit() else text.lower()
-                for text in re.split("([0-9]+)", s)
+                for text in _NAT_SORT_RE.split(j.name)
             ]
 
-        sorted_jobs = sorted(self.jobs.values(), key=lambda j: natural_sort_key(j.name))
+        sorted_jobs = sorted(self.jobs.values(), key=natural_sort_key)
 
         for job in sorted_jobs:
             list_item = QListWidgetItem(f"{job.name} [{job.display_status()}]")
             list_item.setData(Qt.UserRole, job.id)
             self.job_list_widget.addItem(list_item)
+            self._list_items_by_id[job.id] = list_item
 
             if job.id == current_id:
                 self.job_list_widget.setCurrentItem(list_item)

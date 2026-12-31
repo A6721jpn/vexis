@@ -102,7 +102,10 @@ def mesh_outer_ring_quads(mesh_size: float, outer_surfaces: Sequence[int], axes:
     node_tags, node_coords, _ = gmsh.model.mesh.getNodes()
     node_tags = np.asarray(node_tags, dtype=np.int64)
     points_all = np.asarray(node_coords, dtype=float).reshape(-1, 3)
-    node_map = {int(tag): i for i, tag in enumerate(node_tags)}
+
+    # Sort node tags once for O(N log M) C-level searchsorted remapping (replaces np.vectorize)
+    tag_order = np.argsort(node_tags)
+    sorted_tags = node_tags[tag_order]
 
     quads: List[np.ndarray] = []
     tri_count = 0
@@ -112,8 +115,8 @@ def mesh_outer_ring_quads(mesh_size: float, outer_surfaces: Sequence[int], axes:
         for etype, enodes in zip(elem_types, elem_node_tags):
             if etype == 3:  # 4-node quad
                 en = np.asarray(enodes, dtype=np.int64).reshape(-1, 4)
-                mapped = np.vectorize(node_map.__getitem__)(en)
-                quads.append(mapped)
+                pos = np.searchsorted(sorted_tags, en)
+                quads.append(tag_order[pos])
             elif etype == 2:  # 3-node triangle (unexpected if recombination worked)
                 tri_count += len(enodes) // 3
 
@@ -128,10 +131,9 @@ def mesh_outer_ring_quads(mesh_size: float, outer_surfaces: Sequence[int], axes:
 
     quads = np.vstack(quads)
 
-    # Compact point array to those actually referenced by quads
+    # Compact point array to those actually referenced by quads using sorted unique + searchsorted
     used = np.unique(quads)
-    old_to_new = {int(old): i for i, old in enumerate(used)}
     points = points_all[used]
-    quads = np.vectorize(old_to_new.__getitem__)(quads)
+    quads = np.searchsorted(used, quads).astype(np.int64)
 
-    return points, quads.astype(np.int64)
+    return points, quads

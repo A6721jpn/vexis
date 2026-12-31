@@ -15,11 +15,12 @@ class DualLogger:
             try:
                 self.terminal.write(message)
             except AttributeError:
-                pass # Terminal might be None or detached in --noconsole
-        
-        # Always write to file
+                pass  # Terminal might be None or detached in --noconsole
+
+        # Write to file and flush on line boundaries (avoids 2x flush per print)
         self.log.write(message)
-        self.log.flush()
+        if "\n" in message:
+            self.log.flush()
 
     def flush(self):
         if self.terminal:

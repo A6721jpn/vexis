@@ -1,4 +1,4 @@
-import glob
+import fnmatch
 import os
 import re
 import uuid
@@ -8,6 +8,16 @@ from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 import analysis_helpers as helpers
 from src.config_loader import AnalysisConfig
 from src.gui.models.job_item import JobItem, JobStatus
+
+_NAT_SORT_RE = re.compile(r"([0-9]+)")
+_MAX_IN_MEMORY_LOG_LINES = 5000
+
+
+def _natural_sort_key(job):
+    return [
+        int(text) if text.isdigit() else text.lower()
+        for text in _NAT_SORT_RE.split(job.name)
+    ]
 
 
 class AnalysisWorker(QThread):
@@ -111,6 +121,11 @@ class AnalysisWorker(QThread):
                 material_config_path,
                 contact_penalty=contact_penalty,
                 log_path=log_path,
+                dtol=analysis_config.dtol,
+                etol=analysis_config.etol,
+                max_ups=analysis_config.max_ups,
+                aggressiveness=analysis_config.aggressiveness,
+                opt_iter=analysis_config.opt_iter,
             )
             self.job.feb_path = out_feb
             self.progress_updated.emit(job_id, 15, "Prep Complete")
@@ -243,35 +258,41 @@ class JobManager(QObject):
         graph_path = os.path.join(self.result_dir, f"{job_name}_graph.png")
         return os.path.exists(graph_path)
 
+    @staticmethod
+    def _remove_matching_in_dir(directory, patterns):
+        if not os.path.isdir(directory):
+            return
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if not entry.is_file():
+                        continue
+                    fname = entry.name
+                    if any(fnmatch.fnmatchcase(fname, pat) for pat in patterns):
+                        try:
+                            os.remove(entry.path)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+
     def cleanup_job_files(self, job_name):
-        temp_patterns = [
-            os.path.join(self.temp_dir, f"{job_name}.vtk"),
-            os.path.join(self.temp_dir, f"{job_name}.*.vtk"),
-            os.path.join(self.temp_dir, f"{job_name}.feb"),
-            os.path.join(self.temp_dir, f"{job_name}.log"),
-            os.path.join(self.temp_dir, f"{job_name}_*.vtk"),
-            os.path.join(self.temp_dir, f"{job_name}_*.msh"),
-        ]
-
-        for pattern in temp_patterns:
-            for path in glob.glob(pattern):
-                try:
-                    os.remove(path)
-                except Exception:
-                    pass
-
-        result_patterns = [
-            os.path.join(self.result_dir, f"{job_name}_*.txt"),
-            os.path.join(self.result_dir, f"{job_name}_*.csv"),
-            os.path.join(self.result_dir, f"{job_name}_*.png"),
-        ]
-
-        for pattern in result_patterns:
-            for path in glob.glob(pattern):
-                try:
-                    os.remove(path)
-                except Exception:
-                    pass
+        """Remove temp and result artifacts for a job using a single scandir per directory."""
+        temp_patterns = (
+            f"{job_name}.vtk",
+            f"{job_name}.*.vtk",
+            f"{job_name}.feb",
+            f"{job_name}.log",
+            f"{job_name}_*.vtk",
+            f"{job_name}_*.msh",
+        )
+        result_patterns = (
+            f"{job_name}_*.txt",
+            f"{job_name}_*.csv",
+            f"{job_name}_*.png",
+        )
+        self._remove_matching_in_dir(self.temp_dir, temp_patterns)
+        self._remove_matching_in_dir(self.result_dir, result_patterns)
 
     def remove_job_by_path(self, step_path):
         normalized_path = self._normalize_path(step_path)
@@ -281,19 +302,20 @@ class JobManager(QObject):
             self.job_removed.emit(target_id)
 
     def start_batch(self, mesh_only=False):
-        reset_statuses = [
+        reset_statuses = {
             JobStatus.COMPLETED,
             JobStatus.MESH_GENERATED,
             JobStatus.STOPPED,
             JobStatus.SKIPPED,
             JobStatus.ERROR,
-        ]
+        }
         for job in self.jobs.values():
             if job.status in reset_statuses:
                 self.cleanup_job_files(job.name)
                 job.status = JobStatus.PENDING
                 job.progress = 0
                 job.status_text = "Pending"
+                job.log_lines.clear()
                 self.status_changed.emit(job.id, JobStatus.PENDING)
 
         self._batch_running = True
@@ -307,19 +329,8 @@ class JobManager(QObject):
         if self.worker and self.worker.isRunning():
             return
 
-        def natural_sort_key(job):
-            return [
-                int(text) if text.isdigit() else text.lower()
-                for text in re.split(r"([0-9]+)", job.name)
-            ]
-
-        sorted_jobs = sorted(self.jobs.values(), key=natural_sort_key)
-
-        next_job = None
-        for job in sorted_jobs:
-            if job.status == JobStatus.PENDING:
-                next_job = job
-                break
+        pending_jobs = [j for j in self.jobs.values() if j.status == JobStatus.PENDING]
+        next_job = min(pending_jobs, key=_natural_sort_key) if pending_jobs else None
 
         if next_job:
             self.worker = AnalysisWorker(
@@ -351,22 +362,25 @@ class JobManager(QObject):
 
     @Slot(str, int, str)
     def _on_worker_progress(self, job_id, progress, status_text):
-        if job_id in self.jobs:
-            job = self.jobs[job_id]
+        job = self.jobs.get(job_id)
+        if job is not None:
             job.progress = progress
             job.status_text = status_text
             self.progress_changed.emit(job_id, progress, status_text)
 
     @Slot(str, str)
     def _on_worker_log(self, job_id, line):
-        if job_id in self.jobs:
-            self.jobs[job_id].log_lines.append(line)
+        job = self.jobs.get(job_id)
+        if job is not None:
+            job.log_lines.append(line)
+            if len(job.log_lines) > _MAX_IN_MEMORY_LOG_LINES:
+                del job.log_lines[: len(job.log_lines) - _MAX_IN_MEMORY_LOG_LINES]
             self.log_added.emit(job_id, line)
 
     @Slot(str, bool, str)
     def _on_worker_finished(self, job_id, success, error_message=""):
-        if job_id in self.jobs:
-            job = self.jobs[job_id]
+        job = self.jobs.get(job_id)
+        if job is not None:
             if hasattr(self.worker, "_skipped") and self.worker._skipped:
                 job.status = JobStatus.SKIPPED
             elif hasattr(self.worker, "_stopped") and self.worker._stopped:
@@ -384,4 +398,4 @@ class JobManager(QObject):
             self.status_changed.emit(job_id, job.status)
 
         if self._batch_running:
-            QTimer.singleShot(100, self.start_next_job)
+            QTimer.singleShot(0, self.start_next_job)
