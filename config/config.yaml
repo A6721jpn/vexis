@@ -24,8 +24,14 @@ analysis:
   material_name: "Ogden_Rubber_v1" # Reference to material.yaml (From Remote)
   total_stroke: 1.0        # Total depression distance (mm). 
   time_steps: 50           # Number of simulation steps (Default: 20, Full-Push: 50, Push-Return: 100)
-  num_threads:           # Number of CPU threads for solver (Leave empty for full power)
+  num_threads:           # Number of CPU threads for solver (Recommended: physical core count for PARDISO)
   contact_penalty: 5     # Penalty factor for rubber self contact (Default: 5)
+  # --- Optional FEBio Speed-Tuning Overrides (Uncomment to override template2.feb) ---
+  # dtol: 0.01           # Displacement convergence tolerance (Template: 0.005 -> 0.01 saves ~20-30% iterations)
+  # etol: 0.02           # Energy convergence tolerance (Template: 0.01 -> 0.02)
+  # max_ups: 15          # Max BFGS updates before stiffness reform (Template: 10 -> 15)
+  # aggressiveness: 1    # Auto time-stepper aggressiveness (Template: 0 -> 1)
+  # opt_iter: 11         # Optimal iterations per step
 
 # ========================================================================
 #   Copyright (C) 2025 A.O

@@ -9,6 +9,19 @@ import lxml.etree as ET
 import yaml
 from tqdm import tqdm
 
+try:
+    _YAML_LOADER = yaml.CSafeLoader
+except AttributeError:
+    _YAML_LOADER = yaml.SafeLoader
+
+# Pre-compiled regular expressions for hot loops and streaming XML header scan
+_TIME_RE = re.compile(r"time\s*=\s*([\d\.eE\+\-]+)", re.IGNORECASE)
+_CONTROL_BLOCK_RE = re.compile(r"<Control\b[^>]*>(.*?)</Control>", re.DOTALL)
+_STEP_SIZE_RE = re.compile(r"<step_size\b[^>]*>\s*([^<\s]+)\s*</step_size>")
+_TIME_STEPS_RE = re.compile(r"<time_steps\b[^>]*>\s*([^<\s]+)\s*</time_steps>")
+
+_MATERIAL_YAML_CACHE = {}
+
 # Determine base directory for absolute paths
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
@@ -24,6 +37,11 @@ SOLVER_STARTUP_FALLBACK_CODES = {
 }
 
 
+def _load_yaml_fast(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return yaml.load(f, Loader=_YAML_LOADER) or {}
+
+
 def get_solver_status():
     """
     Check solver availability and return status tuple.
@@ -36,12 +54,10 @@ def get_solver_status():
     if os.path.exists(bundled_path):
         return ("Embedded", True)
 
-    # Check config.yaml for febio_path
     config_path = os.path.join(BASE_DIR, "config", "config.yaml")
     if os.path.exists(config_path):
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                config = yaml.safe_load(f)
+            config = _load_yaml_fast(config_path)
             analysis = config.get("analysis", {})
             febio_path = analysis.get("febio_path")
             if febio_path and os.path.exists(febio_path):
@@ -49,12 +65,10 @@ def get_solver_status():
         except Exception:
             pass
 
-    # Check environment variable
     env_path = os.environ.get("FEBIO_PATH")
     if env_path and os.path.exists(env_path):
         return ("External", True)
 
-    # Check default system path
     system_path = r"C:\Program Files\FEBioStudio\bin\febio4.exe"
     if os.path.exists(system_path):
         return ("External", True)
@@ -87,38 +101,76 @@ def redirect_output_to_file(log_path):
 
 def _get_simulation_total_time(feb_path):
     """
-    Parses .feb file to calculate Total Simulation Time.
-    Total Time = <time_steps> * <step_size>
+    Fast streaming extraction of Total Simulation Time (<time_steps> * <step_size>)
+    from .feb file without building a full multi-MB DOM tree.
     """
     try:
-        # Use lxml for robust parsing
+        # <Control> typically appears near the top of .feb files (before <Mesh>),
+        # or occasionally after <Mesh>. Stream in 64KB chunks with small overlap.
+        chunk_size = 65536
+        buf = ""
+        with open(feb_path, "r", encoding="utf-8", errors="ignore") as f:
+            while True:
+                chunk = f.read(chunk_size)
+                if not chunk:
+                    break
+                buf += chunk
+                m = _CONTROL_BLOCK_RE.search(buf)
+                if m:
+                    block = m.group(1)
+                    sm = _STEP_SIZE_RE.search(block)
+                    tm = _TIME_STEPS_RE.search(block)
+                    dt = float(sm.group(1)) if sm else 0.0
+                    steps = int(float(tm.group(1))) if tm else 0
+                    total_time = dt * steps
+                    return total_time if total_time > 0 else 1.0
+                # Keep tail in case <Control> spans chunk boundary
+                idx = buf.rfind("<Control")
+                if idx != -1:
+                    buf = buf[idx:]
+                elif len(buf) > 1024:
+                    buf = buf[-1024:]
+    except Exception:
+        pass
+
+    # Fallback to full lxml parse only if streaming scan failed
+    try:
         tree = ET.parse(feb_path)
         root = tree.getroot()
-
-        # Search anywhere for Control tag (handling nested steps)
-        # FEBio spec v4.0 puts Control inside <step> or at root
         control = root.find(".//Control")
-
-        # If not found via xpath (some ElementTree versions are limited), try explicit step iteration
-        if control is None:
-            for step in root.findall("step"):
-                control = step.find("Control")
-                if control is not None:
-                    break
-
         if control is not None:
             step_size_node = control.find("step_size")
             dt = float(step_size_node.text) if step_size_node is not None else 0.0
-
             time_steps_node = control.find("time_steps")
             steps = int(time_steps_node.text) if time_steps_node is not None else 0
-
             total_time = dt * steps
             return total_time if total_time > 0 else 1.0
-
-        return 1.0  # Default/Fallback
+        return 1.0
     except Exception:
         return 1.0
+
+
+def _make_batched_log_emitter(log_callback, flush_interval_s=0.05, max_lines=32):
+    """Coalesce high-frequency subprocess log lines to prevent flooding the Qt main thread."""
+    if log_callback is None:
+        return (lambda _line: None), (lambda: None)
+
+    buf = []
+    last_flush = [time.monotonic()]
+
+    def flush():
+        if buf:
+            log_callback("\n".join(buf))
+            buf.clear()
+            last_flush[0] = time.monotonic()
+
+    def emit(line):
+        buf.append(line)
+        now = time.monotonic()
+        if len(buf) >= max_lines or (now - last_flush[0]) >= flush_interval_s:
+            flush()
+
+    return emit, flush
 
 
 def run_meshing(
@@ -154,19 +206,14 @@ def run_meshing(
             out_vtk,
         ]
 
-    # os.makedirs(os.path.dirname(os.path.abspath(GLOBAL_LOG_PATH)), exist_ok=True)
-
     if log_path:
+        emit_log, flush_log = _make_batched_log_emitter(log_callback)
         with open(log_path, "a", encoding="utf-8") as f_log:
             f_log.write(f"\n--- Meshing Log for {base_name} ---\n")
             f_log.flush()
 
             try:
-                # Use Popen to capture logs in real-time for GUI
-                # Use CREATE_NO_WINDOW to hide blank console on Windows
-                cflags = 0
-                if os.name == "nt":
-                    cflags = 0x08000000  # CREATE_NO_WINDOW
+                cflags = 0x08000000 if os.name == "nt" else 0
 
                 proc = subprocess.Popen(
                     cmd,
@@ -182,22 +229,25 @@ def run_meshing(
                 for line in proc.stdout:
                     if check_stop_callback and check_stop_callback():
                         proc.kill()
+                        flush_log()
                         f_log.write("\n!!! Meshing Stopped by User !!!\n")
                         raise KeyboardInterrupt("SkipJob")
 
                     f_log.write(line)
-                    if log_callback:
-                        log_callback(line.strip())
+                    emit_log(line.rstrip("\r\n"))
+                flush_log()
                 proc.wait()
                 if proc.returncode != 0:
                     raise subprocess.CalledProcessError(proc.returncode, cmd)
+            except KeyboardInterrupt:
+                raise
             except Exception as e:
+                flush_log()
                 f_log.write(f"\n!!! Meshing Failed: {e} !!!\n")
                 raise RuntimeError(f"Meshing failed for {base_name}.")
 
             f_log.write("-----------------------------------\n")
     else:
-        # Fallback if no log path provided (CLI mode mostly)
         subprocess.run(cmd, check=True)
 
     return out_vtk
@@ -213,6 +263,12 @@ def run_integration(
     material_config_path=None,
     contact_penalty=None,
     log_path=None,
+    *,
+    dtol=None,
+    etol=None,
+    max_ups=None,
+    aggressiveness=None,
+    opt_iter=None,
 ):
     from src.mesh_swap.mesh_replacer import (
         adjust_keycap_height,
@@ -264,12 +320,20 @@ def run_integration(
         # 2. Adjust KEYCAP height to match rubber top (Ref=2.65 default)
         adjust_keycap_height(tree, rubber_max_z)
 
-        # 3. Apply parameter overrides (Push Distance, Steps, Material)
+        # 3. Apply parameter overrides (Push Distance, Steps, Solver Tuning, Material)
         if push_dist_override is not None:
             override_rigid_bc(tree, push_dist_override)
 
-        if steps is not None:
-            override_control_params(tree, steps)
+        if any(v is not None for v in (steps, dtol, etol, max_ups, aggressiveness, opt_iter)):
+            override_control_params(
+                tree,
+                steps,
+                dtol=dtol,
+                etol=etol,
+                max_ups=max_ups,
+                aggressiveness=aggressiveness,
+                opt_iter=opt_iter,
+            )
 
         if material_name and material_config_path:
             update_material_params(tree, material_name, material_config_path)
@@ -298,43 +362,35 @@ def run_solver_and_extract(
 
     env = os.environ.copy()
     if num_threads:
-        env["OMP_NUM_THREADS"] = str(num_threads)
+        t_str = str(num_threads)
+        env["OMP_NUM_THREADS"] = t_str
+        env["MKL_NUM_THREADS"] = t_str
+        env["MKL_DYNAMIC"] = "FALSE"
 
     # Priority list of solver candidates
     solver_candidates = []
 
-    # 1. Bundled solver (always try first)
     bundled_path = os.path.join(BASE_DIR, "solver", "febio4.exe")
     solver_candidates.append(bundled_path)
 
-    # 2. Config path (passed via febio_exe argument from job_manager)
     if febio_exe and febio_exe not in solver_candidates:
         solver_candidates.append(febio_exe)
 
-    # 3. Environment variable
     if os.environ.get("FEBIO_PATH"):
         env_path = os.environ["FEBIO_PATH"]
         if env_path not in solver_candidates:
             solver_candidates.append(env_path)
 
-    # 4. Default System Path
     system_path = r"C:\Program Files\FEBioStudio\bin\febio4.exe"
     if system_path not in solver_candidates:
         solver_candidates.append(system_path)
 
-    # Filter out non-existent if they are just strings (except the last one as placeholder)
-    # We keep the system_path even if it doesn't exist, as a last resort to try.
     valid_candidates = [p for p in solver_candidates if os.path.exists(p)]
-    if not valid_candidates and os.path.exists(
-        system_path
-    ):  # If all others are gone, but system path exists
+    if not valid_candidates and os.path.exists(system_path):
         valid_candidates = [system_path]
-    elif (
-        not valid_candidates
-    ):  # If nothing exists, just try the bundled path as a default
+    elif not valid_candidates:
         valid_candidates = [bundled_path]
 
-    # Ensure unique candidates and order
     valid_candidates = list(dict.fromkeys(valid_candidates))
 
     total_time = _get_simulation_total_time(feb_path)
@@ -350,14 +406,13 @@ def run_solver_and_extract(
         )
 
     proc = None
-    last_refresh_time = time.time()
+    last_refresh_time = time.monotonic()
+    last_reported_percent = -1
 
-    cflags = 0
-    if os.name == "nt":
-        cflags = 0x08000000  # CREATE_NO_WINDOW
+    cflags = 0x08000000 if os.name == "nt" else 0
+    emit_log, flush_log = _make_batched_log_emitter(log_callback)
 
     try:
-        # Open combined log file
         f_global = (
             open(log_path, "a", encoding="utf-8") if log_path else open(os.devnull, "w")
         )
@@ -366,13 +421,11 @@ def run_solver_and_extract(
             f_global.write(f"\n--- Solver Log for {base_name} ---\n")
             f_global.flush()
 
-            # --- Execution Loop ---
             last_error_code = 0
 
             for current_exe in valid_candidates:
                 cmd = [current_exe, "-i", feb_path]
 
-                # Ensure current_exe's dir is in PATH for its own DLLs
                 exe_dir = os.path.dirname(os.path.abspath(current_exe))
                 current_env = env.copy()
                 if exe_dir not in current_env.get("PATH", ""):
@@ -391,7 +444,7 @@ def run_solver_and_extract(
                         env=current_env,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
-                        cwd=work_dir,  # Run in temp dir
+                        cwd=work_dir,
                         text=True,
                         bufsize=1,
                         creationflags=cflags,
@@ -399,44 +452,42 @@ def run_solver_and_extract(
                     if proc.stdout is None:
                         raise RuntimeError("Solver subprocess did not expose stdout.")
 
-                    # Read and log output
                     for line in proc.stdout:
-                        # Check external stop request (GUI)
                         if check_stop_callback and check_stop_callback():
                             proc.kill()
+                            flush_log()
                             f_global.write("!!! Solver Stopped by User !!!\n")
                             return False
 
-                        f_global.write(line)  # Unified log
-                        if log_callback:
-                            log_callback(line.strip())
+                        f_global.write(line)
+                        emit_log(line.rstrip("\r\n"))
 
-                        # Update Progress
-                        if "time" in line:
-                            match = re.search(
-                                r"time\s*=\s*([\d\.eE\+\-]+)", line, re.IGNORECASE
-                            )
+                        if "time" in line or "Time" in line:
+                            match = _TIME_RE.search(line)
                             if match:
                                 try:
                                     current_time = float(match.group(1))
                                     if progress_callback:
                                         percent = (
-                                            int((current_time / total_time) * 100)
+                                            min(int((current_time / total_time) * 100), 99)
                                             if total_time > 0
                                             else 0
                                         )
-                                        progress_callback(min(percent, 99))
+                                        if percent != last_reported_percent:
+                                            last_reported_percent = percent
+                                            progress_callback(percent)
                                     elif solver_bar:
                                         solver_bar.n = current_time
                                         solver_bar.refresh()
-                                    last_refresh_time = time.time()
+                                    last_refresh_time = time.monotonic()
                                 except ValueError:
                                     pass
 
-                        if solver_bar and time.time() - last_refresh_time > 2.0:
+                        if solver_bar and (time.monotonic() - last_refresh_time) > 2.0:
                             solver_bar.refresh()
-                            last_refresh_time = time.time()
+                            last_refresh_time = time.monotonic()
 
+                    flush_log()
                     proc.wait()
                     last_error_code = proc.returncode
                     f_global.write(
@@ -445,12 +496,9 @@ def run_solver_and_extract(
                     f_global.flush()
 
                     if last_error_code == 0:
-                        break  # Success!
+                        break
 
                     normalized_error = last_error_code & 0xFFFFFFFF
-
-                    # If the process failed before solver startup stabilized,
-                    # try the next configured candidate.
                     if normalized_error in SOLVER_STARTUP_FALLBACK_CODES:
                         f_global.write(
                             f"!!! Solver startup failure 0x{normalized_error:08X} for {current_exe}. "
@@ -458,13 +506,12 @@ def run_solver_and_extract(
                         )
                         continue
 
-                    # Other errors
-                    break  # Non-DLL error, stop trying candidates
+                    break
 
                 except Exception as e:
+                    flush_log()
                     f_global.write(f"!!! Popen Failed for {current_exe}: {e} !!!\n")
                     f_global.flush()
-                    # Try next candidate
                     continue
 
             if last_error_code != 0:
@@ -475,12 +522,12 @@ def run_solver_and_extract(
                 f_global.close()
 
     except Exception as e:
+        flush_log()
         if proc and proc.poll() is None:
             proc.kill()
         if solver_bar:
             solver_bar.close()
 
-        # Log error to global log if possible
         if log_path:
             try:
                 with open(log_path, "a", encoding="utf-8") as f_err:
@@ -491,14 +538,9 @@ def run_solver_and_extract(
         if isinstance(e, KeyboardInterrupt) and str(e) == "SkipJob":
             return False
 
-        if not progress_callback:  # CLI
+        if not progress_callback:
             print(f"Solver error: {e}")
 
-        # Re-raise if it's not a handled skip
-        if isinstance(e, KeyboardInterrupt) and str(e) != "SkipJob":
-            raise e
-
-        # For GUI worker to catch
         raise e
     finally:
         if proc and proc.poll() is None:
@@ -506,47 +548,35 @@ def run_solver_and_extract(
         if solver_bar:
             solver_bar.close()
 
-    # 2. Extract Results
-    time.sleep(1.0)
-
-    # Data check in Unified Log
-    # In unified mode, we don't parse a separate log file for "Normal Termination".
-    # We rely on proc.returncode == 0 checked above.
-
+    # 2. Extract Results (no unconditional 1s sleep; safe_move handles brief OS handle release)
     with redirect_output_to_file(log_path):
         from src.mesh_swap.result_analysis.extract_results import process_log
 
-        # src_dir is now the same as work_dir (temp)
-        # Helper for file rotation/movement with retries
+        retry_delays = (0.05, 0.1, 0.25, 0.5, 1.0)
+
         def safe_move(src, dst):
             if not os.path.exists(src):
                 return
-            for i in range(5):
+            for delay in retry_delays:
                 try:
-                    if os.path.exists(dst):
-                        os.remove(dst)
                     os.replace(src, dst)
                     return
                 except OSError:
-                    time.sleep(1.0 + i)
+                    time.sleep(delay)
             tqdm.write(f"  ! Failed to move {os.path.basename(src)}")
 
-        # Looking for data file in work_dir (temp)
-        data_file_name = "rigid_body_data.txt"  # Default name from template
+        data_file_name = "rigid_body_data.txt"
         data_file_path = os.path.join(work_dir, data_file_name)
 
-        # If not found there, check if it somehow ended up in result_dir (CWD usually, but we set CWD to work_dir)
         if not os.path.exists(data_file_path):
             fallback_path = os.path.join(result_dir, data_file_name)
             if os.path.exists(fallback_path):
                 data_file_path = fallback_path
 
-        # If still not found, check extraction logic
         if not os.path.exists(data_file_path):
             print(f"! Data file not found: {data_file_path}")
             return False
 
-        # Move to result dir with new name for processing
         target_data_path = os.path.join(result_dir, f"{base_name}_data.txt")
         safe_move(data_file_path, target_data_path)
 
@@ -567,14 +597,21 @@ def run_solver_and_extract(
 def update_material_params(tree, material_name, yaml_path):
     """
     Overwrites the 'RUBBER' material parameters in the FEBio XML tree
-    using definitions from the material.yaml file.
+    using definitions from the material.yaml file (cached by mtime).
     """
     if not os.path.exists(yaml_path):
         print(f"Warning: Material config not found: {yaml_path}")
         return
 
-    with open(yaml_path, "r", encoding="utf-8") as f:
-        config = yaml.safe_load(f)
+    abs_path = os.path.abspath(yaml_path)
+    st = os.stat(abs_path)
+    cache_key = (abs_path, st.st_mtime_ns, st.st_size)
+    config = _MATERIAL_YAML_CACHE.get(cache_key)
+    if config is None:
+        config = _load_yaml_fast(abs_path)
+        if len(_MATERIAL_YAML_CACHE) > 4:
+            _MATERIAL_YAML_CACHE.clear()
+        _MATERIAL_YAML_CACHE[cache_key] = config
 
     if "materials" not in config or material_name not in config["materials"]:
         print(f"Warning: Material '{material_name}' not found in {yaml_path}")
@@ -584,9 +621,8 @@ def update_material_params(tree, material_name, yaml_path):
     print(f"Updating Material 'RUBBER' to: {material_name}")
 
     root = tree.getroot()
-    # Find RUBBER material (usually id="1" or name="RUBBER")
     target_mat = None
-    for mat in root.findall(".//material"):
+    for mat in root.iter("material"):
         if mat.get("name") == "RUBBER":
             target_mat = mat
             break
@@ -595,20 +631,17 @@ def update_material_params(tree, material_name, yaml_path):
         print("Warning: Material 'RUBBER' not found in template. Cannot update.")
         return
 
-    # Update type if present
     if "type" in mat_conf:
         target_mat.set("type", mat_conf["type"])
 
     params = mat_conf.get("parameters", {})
 
-    # helper to set or update text of sub-element
     def set_val(parent, tag, value):
         node = parent.find(tag)
         if node is None:
             node = ET.SubElement(parent, tag)
         node.text = str(value)
 
-    # 1. Base parameters
     if "density" in params:
         set_val(target_mat, "density", params["density"])
     if "k" in params:
@@ -616,22 +649,15 @@ def update_material_params(tree, material_name, yaml_path):
     if "pressure_model" in params:
         set_val(target_mat, "pressure_model", params["pressure_model"])
 
-    # 2. Viscoelastic (Standard format: t1-t6, g1-g6, g0)
     visco = params.get("visco", {})
     if visco:
-        # Time constants
-        t_list = visco.get("t", [])
-        for i, val in enumerate(t_list):
+        for i, val in enumerate(visco.get("t", [])):
             set_val(target_mat, f"t{i + 1}", val)
-        # Shear relaxation coefficients
-        g_list = visco.get("g", [])
-        for i, val in enumerate(g_list):
+        for i, val in enumerate(visco.get("g", [])):
             set_val(target_mat, f"g{i + 1}", val)
-
         if "g0" in visco:
             set_val(target_mat, "g0", visco["g0"])
 
-    # 3. Elastic (Sub-element)
     el_conf = params.get("elastic", {})
     if el_conf:
         elastic_node = target_mat.find("elastic")
@@ -641,18 +667,13 @@ def update_material_params(tree, material_name, yaml_path):
         if "type" in el_conf:
             elastic_node.set("type", el_conf["type"])
 
-        # Ogden specific: c1-c6, m1-m6
-        c_list = el_conf.get("c", [])
-        for i, val in enumerate(c_list):
+        for i, val in enumerate(el_conf.get("c", [])):
             set_val(elastic_node, f"c{i + 1}", val)
-
-        m_list = el_conf.get("m", [])
-        for i, val in enumerate(m_list):
+        for i, val in enumerate(el_conf.get("m", [])):
             set_val(elastic_node, f"m{i + 1}", val)
 
-        # Generic support: other parameters in el_conf that are not 'type', 'c', 'm'
         for key, val in el_conf.items():
-            if key not in ["type", "c", "m"]:
+            if key not in ("type", "c", "m"):
                 set_val(elastic_node, key, val)
 
 
@@ -666,7 +687,6 @@ def update_contact_penalty(tree, penalty_value):
     print(f"Updating RUBBER_SELF_CONTACT penalty to: {penalty_value}")
     root = tree.getroot()
 
-    # Search for the contact definition
     target_contact = None
     for contact in root.iter("contact"):
         if contact.get("name") == "RUBBER_SELF_CONTACT":
@@ -677,7 +697,6 @@ def update_contact_penalty(tree, penalty_value):
         print("Warning: Contact 'RUBBER_SELF_CONTACT' not found in template.")
         return
 
-    # Update penalty
     penalty_node = target_contact.find("penalty")
     if penalty_node is None:
         penalty_node = ET.SubElement(target_contact, "penalty")

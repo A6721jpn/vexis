@@ -8,7 +8,7 @@ import meshio
 import gmsh
 import contextlib
 from scipy.spatial import cKDTree
-from typing import Tuple
+from typing import Sequence, Tuple
 
 
 def rotate_about_canonical_y(points: np.ndarray, angle_deg: float) -> np.ndarray:
@@ -316,15 +316,12 @@ def _snap_near_axis_points(mesh: fe.Mesh, tol: float) -> None:
 
 
 def _count_degenerate_cells(cells: np.ndarray) -> int:
-    """Return number of cells that reference duplicate vertex ids."""
+    """Return number of cells that reference duplicate vertex ids (vectorized)."""
     cells = np.asarray(cells)
-    if cells.ndim != 2:
+    if cells.ndim != 2 or cells.shape[0] == 0:
         return 0
-    deg = 0
-    for c in cells:
-        if len(set(map(int, c))) != len(c):
-            deg += 1
-    return deg
+    sorted_cells = np.sort(cells, axis=1)
+    return int(np.count_nonzero(np.any(sorted_cells[:, 1:] == sorted_cells[:, :-1], axis=1)))
 
 
 def stitch_core_ring_conformal(
@@ -334,66 +331,50 @@ def stitch_core_ring_conformal(
     pc = np.asarray(mesh_core.points, dtype=float)
     pr = np.asarray(mesh_ring_3d.points, dtype=float)
 
-    # Identify interface nodes by radius (canonical: R = hypot(X,Z))
     rc = np.hypot(pc[:, 0], pc[:, 2])
     rr = np.hypot(pr[:, 0], pr[:, 2])
 
-    core_ids = np.where(np.abs(rc - float(R_core)) < float(tol_r))[0].astype(int)
-    ring_ids = np.where(np.abs(rr - float(R_core)) < float(tol_r))[0].astype(int)
+    core_ids = np.flatnonzero(np.abs(rc - float(R_core)) < float(tol_r))
+    ring_ids = np.flatnonzero(np.abs(rr - float(R_core)) < float(tol_r))
 
     if len(core_ids) == 0 or len(ring_ids) == 0:
         raise RuntimeError(
             f"[stitch] No interface nodes found (core={len(core_ids)}, ring={len(ring_ids)})."
         )
 
-    # Build KDTree on core interface nodes and map each ring interface node to its nearest core node.
     tree = cKDTree(pc[core_ids])
     dist, nn = tree.query(pr[ring_ids], k=1)
-    nn = nn.astype(int)
 
-    # Tolerance in XYZ (after snap, this should be near zero). Allow slightly larger than tol_r.
     tol_xyz = max(float(tol_r) * 5.0, 1e-9)
     ok = dist <= tol_xyz
 
     if not np.all(ok):
-        bad = int(np.sum(~ok))
+        bad = int(np.count_nonzero(~ok))
         dmax = float(np.max(dist))
         print(
             f"[stitch] WARNING: {bad}/{len(ok)} ring interface nodes did not match within tol_xyz={tol_xyz:g} (max d={dmax:g})."
         )
 
-    # Mapping: ring_point_index -> core_point_index
-    ring_to_core = {
-        int(ring_ids[i]): int(core_ids[nn[i]]) for i in range(len(ring_ids)) if ok[i]
-    }
+    matched_ring_ids = ring_ids[ok]
+    matched_core_ids = core_ids[nn[ok]]
 
-    # Decide which ring points to keep (drop those that map to core)
     keep = np.ones(len(pr), dtype=bool)
-    for rid in ring_to_core.keys():
-        keep[rid] = False
+    keep[matched_ring_ids] = False
 
-    # Build new index for all ring points (either mapped onto core indices, or appended after core points)
     core_n = len(pc)
-    new_index = np.full(len(pr), -1, dtype=int)
+    new_index = np.empty(len(pr), dtype=np.int64)
+    new_index[matched_ring_ids] = matched_core_ids
 
-    # 1) mapped ones
-    for rid, cid in ring_to_core.items():
-        new_index[rid] = cid
+    kept_ids = np.flatnonzero(keep)
+    new_index[kept_ids] = core_n + np.arange(len(kept_ids), dtype=np.int64)
 
-    # 2) kept ones -> appended
-    kept_ids = np.where(keep)[0].astype(int)
-    new_index[kept_ids] = core_n + np.arange(len(kept_ids), dtype=int)
-
-    # Remap ring cells
-    ring_cells = np.asarray(mesh_ring_3d.cells, dtype=int)
+    ring_cells = np.asarray(mesh_ring_3d.cells, dtype=np.int64)
     ring_cells_m = new_index[ring_cells]
 
-    # Combine points + cells
     points = np.vstack([pc, pr[kept_ids]])
-    core_cells = np.asarray(mesh_core.cells, dtype=int)
+    core_cells = np.asarray(mesh_core.cells, dtype=np.int64)
     cells = np.vstack([core_cells, ring_cells_m])
 
-    # Preserve cell type (must match)
     ct_core = getattr(mesh_core, "cell_type", None)
     ct_ring = getattr(mesh_ring_3d, "cell_type", None)
     if ct_core is None:
@@ -405,7 +386,7 @@ def stitch_core_ring_conformal(
 
     merged = fe.Mesh(points, cells, ct_core)
     print(
-        f"[stitch] Stitched ring->core on {len(ring_to_core)} nodes; kept ring nodes={len(kept_ids)}."
+        f"[stitch] Stitched ring->core on {len(matched_ring_ids)} nodes; kept ring nodes={len(kept_ids)}."
     )
     return merged
 
@@ -433,48 +414,125 @@ def _merge_duplicate_points_with_backoff(
     return mesh
 
 
-def save_mesh_with_optional_quadratic(
-    mesh: fe.Mesh, output_path: str, element_order: int
-) -> None:
-    """
-    Save mesh as VTK (primary) or MSH (interoperability).
-    Higher-order mesh is generated via Gmsh if element_order > 1.
-    """
-    out_dir = os.path.dirname(output_path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
+# Standard VTK / FEBio Hex20 mid-edge pairs:
+# 8(0-1), 9(1-2), 10(2-3), 11(3-0), 12(4-5), 13(5-6), 14(6-7), 15(7-4), 16(0-4), 17(1-5), 18(2-6), 19(3-7)
+_HEX20_EDGE_PAIRS = np.array(
+    [
+        [0, 1],
+        [1, 2],
+        [2, 3],
+        [3, 0],
+        [4, 5],
+        [5, 6],
+        [6, 7],
+        [7, 4],
+        [0, 4],
+        [1, 5],
+        [2, 6],
+        [3, 7],
+    ],
+    dtype=np.intp,
+)
 
-    meshio_mesh = mesh.as_meshio()
-    ext = os.path.splitext(output_path)[1].lower()
 
+def elevate_hex8_to_hex20(
+    points: np.ndarray, hex8_cells: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Pure-NumPy O(E log E) elevation from Hex8 to standard VTK/FEBio Hex20.
+    Eliminates Gmsh re-initialization, temporary ASCII .msh round-trips, and unused Hex27 face/body nodes.
+    """
+    pts = np.asarray(points, dtype=np.float64)
+    cells = np.asarray(hex8_cells, dtype=np.int64)
+    if cells.size == 0:
+        return pts, np.empty((0, 20), dtype=np.int64)
+
+    n_corners = pts.shape[0]
+    n_elems = cells.shape[0]
+
+    # Extract all 12 edges per element: shape (n_elems * 12, 2)
+    edges = cells[:, _HEX20_EDGE_PAIRS].reshape(-1, 2)
+    e_min = np.minimum(edges[:, 0], edges[:, 1])
+    e_max = np.maximum(edges[:, 0], edges[:, 1])
+
+    # Pack undirected edge pairs into 64-bit keys for single-pass C-level deduplication
+    keys = (e_min.astype(np.uint64) << np.uint64(32)) | e_max.astype(np.uint64)
+    _, first_idx, inv = np.unique(keys, return_index=True, return_inverse=True)
+
+    unique_e0 = e_min[first_idx]
+    unique_e1 = e_max[first_idx]
+    mid_points = 0.5 * (pts[unique_e0] + pts[unique_e1])
+
+    points_20 = np.vstack([pts, mid_points])
+    mid_node_ids = (n_corners + inv).reshape(n_elems, 12)
+    hex20_cells = np.concatenate([cells, mid_node_ids], axis=1)
+    return points_20, hex20_cells
+
+
+def _build_output_meshio(mesh: fe.Mesh, element_order: int, tmp_base: str) -> meshio.Mesh:
+    """Build target-order meshio.Mesh once (pure NumPy for Hex8/Hex20, Gmsh fallback for order > 2)."""
     if element_order == 1:
-        # Linear (Hex8): Direct save via meshio
-        # For .msh, use gmsh22 for better compatibility with target solvers
-        fmt = "gmsh22" if ext == ".msh" else None
-        meshio.write(output_path, meshio_mesh, file_format=fmt, binary=False)
-    else:
-        # Higher-order: Use Gmsh to elevate order
-        base, _ = os.path.splitext(output_path)
-        tmp_lin = base + "_tmp_lin.msh"
-        tmp_ho = base + "_tmp_ho.msh"
+        return mesh.as_meshio()
 
+    cells = np.asarray(mesh.cells, dtype=np.int64)
+    if element_order == 2 and cells.ndim == 2 and cells.shape[1] == 8:
+        pts20, hex20 = elevate_hex8_to_hex20(mesh.points, cells)
+        return meshio.Mesh(points=pts20, cells=[("hexahedron20", hex20)])
+
+    # Fallback for non-Hex8 or order > 2
+    meshio_mesh = mesh.as_meshio()
+    tmp_lin = tmp_base + "_tmp_lin.msh"
+    tmp_ho = tmp_base + "_tmp_ho.msh"
+    try:
         meshio.write(tmp_lin, meshio_mesh, file_format="gmsh22", binary=False)
         gmsh.initialize()
         try:
+            gmsh.option.setNumber("General.NumThreads", max(1, os.cpu_count() or 4))
             gmsh.open(tmp_lin)
             gmsh.model.mesh.setOrder(int(element_order))
             gmsh.write(tmp_ho)
         finally:
             gmsh.finalize()
-
-        if ext == ".msh":
-            shutil.move(tmp_ho, output_path)
-        else:
-            m = meshio.read(tmp_ho)
-            meshio.write(output_path, m, binary=False)
-
+        return meshio.read(tmp_ho)
+    finally:
         for p in (tmp_lin, tmp_ho):
             with contextlib.suppress(OSError):
                 os.remove(p)
 
-    print(f"[OK] Mesh saved: {output_path} (Order {element_order})")
+
+def save_mesh_outputs(
+    mesh: fe.Mesh, output_paths: Sequence[str], element_order: int
+) -> None:
+    """
+    Elevate mesh ONCE and write all requested output paths (.vtk, .msh, etc.).
+    Uses binary VTK for fast write/read while preserving ASCII gmsh22 for .msh compatibility.
+    """
+    valid_paths = [p for p in output_paths if p]
+    if not valid_paths:
+        return
+
+    first_base, _ = os.path.splitext(valid_paths[0])
+    out_mesh = _build_output_meshio(mesh, int(element_order), first_base)
+
+    for output_path in valid_paths:
+        out_dir = os.path.dirname(output_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        ext = os.path.splitext(output_path)[1].lower()
+        if ext == ".msh":
+            meshio.write(output_path, out_mesh, file_format="gmsh22", binary=False)
+        elif ext == ".vtk":
+            meshio.write(output_path, out_mesh, binary=True)
+        else:
+            meshio.write(output_path, out_mesh, binary=False)
+        print(f"[OK] Mesh saved: {output_path} (Order {element_order})")
+
+
+def save_mesh_with_optional_quadratic(
+    mesh: fe.Mesh, output_path: str, element_order: int
+) -> None:
+    """
+    Save mesh as VTK (primary) or MSH (interoperability).
+    Backward-compatible wrapper around save_mesh_outputs.
+    """
+    save_mesh_outputs(mesh, [output_path], element_order=int(element_order))

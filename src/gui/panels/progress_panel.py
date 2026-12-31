@@ -25,7 +25,8 @@ class ProgressPanel(QWidget):
         layout.addWidget(QLabel("Logs:"))
         self.log_area = QPlainTextEdit()
         self.log_area.setReadOnly(True)
-        # Style moved to QSS
+        # Bound document block count so long FEBio logs stay O(1) fast in Qt layout
+        self.log_area.setMaximumBlockCount(5000)
         layout.addWidget(self.log_area)
 
     def set_job_info(self, name, status_text, progress):
@@ -34,8 +35,11 @@ class ProgressPanel(QWidget):
         self.progress_bar.setValue(progress)
 
     def append_log(self, text):
+        sb = self.log_area.verticalScrollBar()
+        at_bottom = sb.value() >= sb.maximum() - 4
         self.log_area.appendPlainText(text)
-        self.log_area.moveCursor(QTextCursor.MoveOperation.End)
+        if at_bottom:
+            self.log_area.moveCursor(QTextCursor.MoveOperation.End)
 
     def clear(self):
         self.log_area.clear()

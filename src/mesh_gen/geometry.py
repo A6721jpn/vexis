@@ -40,11 +40,8 @@ def _unique_sorted_xy(x, y, decimals: int = 12):
     x, y = x[order], y[order]
     xr = np.round(x, int(decimals))
     uniq, inv = np.unique(xr, return_inverse=True)
-    y_acc = np.zeros_like(uniq, dtype=float)
-    cnt = np.zeros_like(uniq, dtype=int)
-    for k, yy in zip(inv, y):
-        y_acc[k] += float(yy)
-        cnt[k] += 1
+    y_acc = np.bincount(inv, weights=y)
+    cnt = np.bincount(inv)
     y_acc /= np.maximum(cnt, 1)
     return uniq.astype(float), y_acc.astype(float)
 
@@ -274,6 +271,7 @@ def analyze_geometry_and_split(
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 1)  # Enable terminal output
     gmsh.option.setNumber("General.Verbosity", 2)  # Reduce verbosity
+    gmsh.option.setNumber("General.NumThreads", max(1, os.cpu_count() or 4))
     # Disable GUI/graphics to prevent Qt/FLTK initialization
     try:
         gmsh.option.setNumber("General.NoPopup", 1)

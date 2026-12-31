@@ -7,6 +7,7 @@ os.environ.setdefault("VTK_DEFAULT_OPENGL_WINDOW", "vtkOSOpenGLRenderWindow")
 # =========================================================
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import glob
 import sys
 
@@ -40,6 +41,12 @@ def main():
         "--skip-mesh",
         action="store_true",
         help="Skip mesh generation, use existing .vtk in temp/ (matches step filename).",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Parallel worker count for --mesh-only batch runs (default: 1).",
     )
 
     # Internal hidden arguments for meshing subprocess (frozen EXE support)
@@ -85,6 +92,26 @@ def main():
     print("--- Auto Analysis Workflow ---")
     print(f"Target Files: {len(steps)} | Mode: {mode_label}")
     print("Controls: [s] = Skip current job, [Ctrl+C] = Stop all")
+
+    # Parallel meshing fast-path when --mesh-only and --workers > 1
+    if args.mesh_only and args.workers > 1 and len(steps) > 1:
+        max_workers = min(args.workers, len(steps), os.cpu_count() or 4)
+        print(f"Parallel Mesh-Only Mode: {max_workers} concurrent workers")
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {
+                pool.submit(helpers.run_meshing, sp, CONFIG_FILE, TEMP_DIR): sp
+                for sp in steps
+            }
+            with tqdm(total=len(steps), desc="Meshing (Parallel)", position=0) as pbar:
+                for fut in as_completed(futures):
+                    base_name = os.path.basename(futures[fut])
+                    try:
+                        fut.result()
+                    except Exception as error:
+                        tqdm.write(f"\n! ERROR in {base_name}: {error}")
+                    pbar.update(1)
+        print("\nWorkflow Completed.")
+        return
 
     with tqdm(steps, desc="Initializing...", position=0) as pbar:
         for step_path in pbar:
@@ -133,6 +160,11 @@ def main():
                     mat_name,
                     MATERIAL_CONFIG,
                     contact_penalty=contact_penalty,
+                    dtol=analysis_config.dtol,
+                    etol=analysis_config.etol,
+                    max_ups=analysis_config.max_ups,
+                    aggressiveness=analysis_config.aggressiveness,
+                    opt_iter=analysis_config.opt_iter,
                 )
                 update_status(m="x" if not args.skip_mesh else "s", p="x")
 

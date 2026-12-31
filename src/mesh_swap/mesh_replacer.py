@@ -1,49 +1,236 @@
+import os
+from xml.sax.saxutils import quoteattr
 import lxml.etree as ET
 import numpy as np
 
 try:
     from .set_reconstructor import SetReconstructor
-    # print("Imported SetReconstructor from relative path")
 except ImportError as e1:
     try:
         from mesh_swap_automation.set_reconstructor import SetReconstructor
-        # print("Imported SetReconstructor from absolute package path")
     except ImportError as e2:
         try:
             from set_reconstructor import SetReconstructor
-            # print("Imported SetReconstructor from global path")
         except ImportError as e3:
             print(f"FAILED to import SetReconstructor. Errors: {e1}, {e2}, {e3}")
-            pass
+            SetReconstructor = None
+
+
+# Cache raw template XML bytes keyed by (abspath, mtime_ns, size) to skip disk I/O across batch jobs
+_TEMPLATE_BYTES_CACHE = {}
+
+_MESH_TAG_ORDER = {
+    "Nodes": 0,
+    "Elements": 1,
+    "NodeSet": 2,
+    "Surface": 3,
+    "ElementSet": 4,
+    "DiscreteSet": 5,
+    "SurfacePair": 6,
+}
+
+_ELEM_TAGS = frozenset({"elem", "hex8", "hex20", "tet4", "penta6", "quad4", "quad8", "tri3", "tri6"})
+
+_FACE_TAG_BY_COUNT = {
+    4: "quad4",
+    3: "tri3",
+    8: "quad8",
+    6: "tri6",
+}
 
 
 def load_reference(path):
-    """Parses the FEBio XML file."""
-    parser = ET.XMLParser(remove_blank_text=False)
-    tree = ET.parse(path, parser)
-    return tree
+    """Parses the FEBio XML file, caching raw bytes across batch jobs."""
+    abs_path = os.path.abspath(path)
+    st = os.stat(abs_path)
+    cache_key = (abs_path, st.st_mtime_ns, st.st_size)
+    raw = _TEMPLATE_BYTES_CACHE.get(cache_key)
+    if raw is None:
+        with open(abs_path, "rb") as f:
+            raw = f.read()
+        # Keep cache bounded
+        if len(_TEMPLATE_BYTES_CACHE) > 4:
+            _TEMPLATE_BYTES_CACHE.clear()
+        _TEMPLATE_BYTES_CACHE[cache_key] = raw
+
+    parser = ET.XMLParser(remove_blank_text=False, huge_tree=True)
+    root = ET.fromstring(raw, parser=parser)
+    return ET.ElementTree(root)
 
 
 def find_available_start_id(tree, count, tag_type="node"):
     """
-    Finds the next available ID for nodes or elements.
-    Uses max(existing_ids) + 1 for simplicity and reliability.
+    Finds the next available ID for nodes or elements without full-document XPath.
     """
-    if tag_type == "node":
-        xpath = "//node[@id]"
-    else:
-        xpath = "//Mesh//elem[@id] | //Mesh//hex8[@id] | //Mesh//tet4[@id] | //Mesh//penta6[@id] | //Mesh//quad4[@id] | //Mesh//tri3[@id]"
+    root = tree.getroot()
+    mesh = root.find("Mesh")
+    max_id = 0
 
-    ids = [int(el.get("id")) for el in tree.xpath(xpath) if el.get("id")]
-    return max(ids, default=0) + 1
+    if tag_type == "node":
+        containers = mesh.findall("Nodes") if mesh is not None else root.iter("Nodes")
+        for nodes_block in containers:
+            for el in nodes_block:
+                id_str = el.get("id")
+                if id_str:
+                    val = int(id_str)
+                    if val > max_id:
+                        max_id = val
+    else:
+        if mesh is not None:
+            for block in mesh:
+                if block.tag in ("Elements", "Surface"):
+                    for el in block:
+                        if el.tag in _ELEM_TAGS:
+                            id_str = el.get("id")
+                            if id_str:
+                                val = int(id_str)
+                                if val > max_id:
+                                    max_id = val
+        else:
+            for el in root.iter():
+                if el.tag in _ELEM_TAGS:
+                    id_str = el.get("id")
+                    if id_str:
+                        val = int(id_str)
+                        if val > max_id:
+                            max_id = val
+
+    return max_id + 1
 
 
 def _set_xml_tail(elements, indent="\n\t\t\t", last_indent="\n\t\t"):
     """Set proper tail (indentation) for a list of XML elements."""
-    for elem in elements[:-1] if elements else []:
+    if not elements:
+        return
+    for elem in elements[:-1]:
         elem.tail = indent
-    if elements:
-        elements[-1].tail = last_indent
+    elements[-1].tail = last_indent
+
+
+def _find_insert_index(parent, tag_priority):
+    my_rank = _MESH_TAG_ORDER.get(tag_priority)
+    if my_rank is None:
+        return len(parent)
+
+    insert_idx = 0
+    for i, child in enumerate(parent):
+        child_rank = _MESH_TAG_ORDER.get(child.tag)
+        if child_rank is not None:
+            if child_rank <= my_rank:
+                insert_idx = i + 1
+            else:
+                return i
+    return insert_idx
+
+
+def _format_attrs(attr_items):
+    return " ".join(f"{k}={quoteattr(str(v))}" for k, v in attr_items.items())
+
+
+def _build_nodes_xml_element(part_name, new_nodes, start_node_id, attrib=None, tail=None):
+    """Build <Nodes> XML subtree in bulk via C-level ET.fromstring (5-10x faster than SubElement loops)."""
+    attr_items = dict(attrib) if attrib else {"name": part_name}
+    attr_str = _format_attrs(attr_items)
+
+    n_nodes = len(new_nodes)
+    if n_nodes == 0:
+        elem = ET.Element("Nodes", attr_items)
+        if tail is not None:
+            elem.tail = tail
+        return elem
+
+    nodes_arr = np.asarray(new_nodes, dtype=np.float64)
+    lines = [
+        f'<node id="{start_node_id + i}">{x:e},{y:e},{z:e}</node>'
+        for i, (x, y, z) in enumerate(nodes_arr.tolist())
+    ]
+    xml_str = f"<Nodes {attr_str}>\n\t\t\t" + "\n\t\t\t".join(lines) + "\n\t\t</Nodes>"
+    elem = ET.fromstring(xml_str.encode("utf-8"))
+    if tail is not None:
+        elem.tail = tail
+    return elem
+
+
+def _build_elements_xml_element(
+    part_name, elem_type, new_elements, start_elem_id, start_node_id, attrib=None, tail=None
+):
+    """Build <Elements> XML subtree in bulk via C-level ET.fromstring."""
+    attr_items = dict(attrib) if attrib else {"type": elem_type, "name": part_name}
+    attr_items["type"] = elem_type
+    attr_str = _format_attrs(attr_items)
+
+    n_elems = len(new_elements)
+    if n_elems == 0:
+        elem = ET.Element("Elements", attr_items)
+        if tail is not None:
+            elem.tail = tail
+        return elem
+
+    elems_arr = np.asarray(new_elements, dtype=np.int64) + start_node_id
+    lines = [
+        f'<elem id="{start_elem_id + i}">{",".join(map(str, row))}</elem>'
+        for i, row in enumerate(elems_arr.tolist())
+    ]
+    xml_str = f"<Elements {attr_str}>\n\t\t\t" + "\n\t\t\t".join(lines) + "\n\t\t</Elements>"
+    elem = ET.fromstring(xml_str.encode("utf-8"))
+    if tail is not None:
+        elem.tail = tail
+    return elem
+
+
+def _build_nodeset_xml_element(name, node_indices, start_node_id, n_nodes, attrib=None, tail=None):
+    """Build <NodeSet> XML subtree in bulk."""
+    attr_items = dict(attrib) if attrib else {"name": name}
+    attr_str = _format_attrs(attr_items)
+    valid = [start_node_id + idx for idx in node_indices if 0 <= idx < n_nodes]
+    if not valid:
+        elem = ET.Element("NodeSet", attr_items)
+        if tail is not None:
+            elem.tail = tail
+        return elem
+
+    lines = [f'<node id="{gid}"/>' for gid in valid]
+    xml_str = f"<NodeSet {attr_str}>\n\t\t\t" + "\n\t\t\t".join(lines) + "\n\t\t</NodeSet>"
+    elem = ET.fromstring(xml_str.encode("utf-8"))
+    if tail is not None:
+        elem.tail = tail
+    return elem
+
+
+def _build_surface_xml_element(
+    name, faces, start_surf_id, start_node_id, n_nodes, attrib=None, tail=None
+):
+    """Build <Surface> XML subtree in bulk and return (element, next_surf_id)."""
+    attr_items = dict(attrib) if attrib else {"name": name}
+    attr_str = _format_attrs(attr_items)
+
+    if not faces:
+        elem = ET.Element("Surface", attr_items)
+        if tail is not None:
+            elem.tail = tail
+        return elem, start_surf_id
+
+    lines = []
+    current_id = start_surf_id
+    for face_conn in faces:
+        if any(idx < 0 or idx >= n_nodes for idx in face_conn):
+            continue
+        tag = _FACE_TAG_BY_COUNT.get(len(face_conn), "quad4")
+        nids_str = ",".join(str(start_node_id + idx) for idx in face_conn)
+        lines.append(f'<{tag} id="{current_id}">{nids_str}</{tag}>')
+        current_id += 1
+
+    if not lines:
+        elem = ET.Element("Surface", attr_items)
+        if tail is not None:
+            elem.tail = tail
+        return elem, current_id
+
+    xml_str = f"<Surface {attr_str}>\n\t\t\t" + "\n\t\t\t".join(lines) + "\n\t\t</Surface>"
+    elem = ET.fromstring(xml_str.encode("utf-8"))
+    if tail is not None:
+        elem.tail = tail
+    return elem, current_id
 
 
 def replace_mesh(tree, new_nodes, new_elements, part_name, elem_type="hex8"):
@@ -56,23 +243,23 @@ def replace_mesh(tree, new_nodes, new_elements, part_name, elem_type="hex8"):
         raise ValueError("No <Mesh> section found in file.")
 
     # 0. Initialize Set Reconstructor
-    try:
-        reconstructor = SetReconstructor(tree, part_name)
-        print(
-            f"SetReconstructor initialized for {part_name}. Found {len(reconstructor.set_definitions)} sets to preserve."
-        )
-    except Exception as e:
-        print(f"Warning: Failed to initialize SetReconstructor: {e}")
-        reconstructor = None
+    reconstructor = None
+    if SetReconstructor is not None:
+        try:
+            reconstructor = SetReconstructor(tree, part_name)
+            print(
+                f"SetReconstructor initialized for {part_name}. Found {len(reconstructor.set_definitions)} sets to preserve."
+            )
+        except Exception as e:
+            print(f"Warning: Failed to initialize SetReconstructor: {e}")
+            reconstructor = None
 
     # INJECT MISSING SURFACE RULES
     if reconstructor:
-        # Rule 1: Bottom Contact Primary (Bottom face excluding absolute bottom)
         target = "RUBBER_BOTTOM_CONTACTPrimary"
         reconstructor.set_definitions = [
             d for d in reconstructor.set_definitions if d["name"] != target
         ]
-
         print(f"Enforcing surface definition: {target} (z_down_except_bottom)")
         reconstructor.set_definitions.append(
             {
@@ -83,12 +270,10 @@ def replace_mesh(tree, new_nodes, new_elements, part_name, elem_type="hex8"):
             }
         )
 
-        # Rule 2: Top Contact Primary (Top face)
         target_top = "TOP_CONTACTPrimary"
         reconstructor.set_definitions = [
             d for d in reconstructor.set_definitions if d["name"] != target_top
         ]
-
         print(f"Enforcing surface definition: {target_top} (z_up)")
         reconstructor.set_definitions.append(
             {
@@ -109,137 +294,35 @@ def replace_mesh(tree, new_nodes, new_elements, part_name, elem_type="hex8"):
     if target_nodes_node is None:
         raise ValueError(f"Could not find <Nodes name='{part_name}'>")
 
-    # Remove old nodes from XML and capture coords for alignment
-    old_node_ids = set()
-    old_coords = []
+    # Collect old node IDs without unnecessary coordinate parsing
+    if reconstructor is not None:
+        old_node_ids = set(reconstructor.part_node_ids)
+    else:
+        old_node_ids = set()
+        for child in target_nodes_node:
+            id_str = child.get("id")
+            if id_str:
+                try:
+                    old_node_ids.add(int(id_str))
+                except ValueError:
+                    pass
 
-    for child in list(target_nodes_node):
-        try:
-            nid = int(child.get("id"))
-            old_node_ids.add(nid)
-            # Parse coords
-            if child.text:
-                c = [float(x) for x in child.text.strip().replace("\t", "").split(",")]
-                old_coords.append(c)
-        except (TypeError, ValueError):
-            pass
-        target_nodes_node.remove(child)
-
-    print(f"Removed {len(old_node_ids)} old nodes from {part_name}.")
-
-    # Move target_nodes_node to the correct position (After last Nodes, before Elements/Surfaces)
+    old_nodes_attrib = dict(target_nodes_node.attrib)
+    old_nodes_tail = target_nodes_node.tail
     mesh_section.remove(target_nodes_node)
-
-    # helper to find insertion index
-    def find_insert_index(parent, tag_priority):
-        # Tags order: Nodes, Elements, NodeSet, Surface, ElementSet, ...
-        # We want to insert 'tag_priority' (e.g. Nodes) after existing ones of same type,
-        # or before any type that comes 'after' it in priority.
-        order = [
-            "Nodes",
-            "Elements",
-            "NodeSet",
-            "Surface",
-            "ElementSet",
-            "DiscreteSet",
-            "SurfacePair",
-        ]
-
-        try:
-            my_rank = order.index(tag_priority)
-        except ValueError:
-            return len(parent)  # Append if unknown
-
-        insert_idx = 0
-        for i, child in enumerate(parent):
-            if child.tag in order:
-                child_rank = order.index(child.tag)
-                if child_rank <= my_rank:
-                    insert_idx = i + 1
-                else:
-                    # Found a tag that comes *after*. Insert here.
-                    return i  # Insert *before* this child
-            else:
-                # Unknown tag (e.g. comment), skip or treat as after?
-                pass
-
-        return insert_idx
-
-    # Insert Nodes
-    node_idx = find_insert_index(mesh_section, "Nodes")
-    mesh_section.insert(node_idx, target_nodes_node)
-    print(f"Moved <Nodes name='{part_name}'> to index {node_idx} of <Mesh> section.")
-
-    # Auto-Align: Shift new_nodes to match Centroid XY and Base Z of old_nodes
-    # [DISABLED] 2024-12-18: Causing harmful center offset when mesh sizes differ.
-    # if len(old_coords) > 0 and len(new_nodes) > 0:
-    #     try:
-    #         old_arr = np.array(old_coords)
-    #         new_arr = np.array(new_nodes)
-    #
-    #         # Auto-Align: Shift new_nodes to match Min-X, Min-Y, and Min-Z of old_nodes
-    #
-    #         # Recompute Min/Max
-    #         old_min = np.min(old_arr, axis=0)
-    #         new_min = np.min(new_arr, axis=0)
-    #
-    #         old_max = np.max(old_arr, axis=0)
-    #
-    #         # Align Min coordinates exactly (Bottom-Left-Front corner)
-    #         shift_x = old_min[0] - new_min[0]
-    #         shift_y = old_min[1] - new_min[1]
-    #         shift_z = old_min[2] - new_min[2]
-    #
-    #         print(f"Aligning mesh (Min-XYZ): dx={shift_x:.4f}, dy={shift_y:.4f}, dz={shift_z:.4f}")
-    #
-    #         # Apply shift to NEW NODES directly
-    #         if isinstance(new_nodes, np.ndarray):
-    #             new_nodes[:, 0] += shift_x
-    #             new_nodes[:, 1] += shift_y
-    #             new_nodes[:, 2] += shift_z
-    #         else:
-    #             # Assume list of lists/tuples
-    #             shifted_nodes = []
-    #             for node in new_nodes:
-    #                 shifted_nodes.append([
-    #                     node[0] + shift_x,
-    #                     node[1] + shift_y,
-    #                     node[2] + shift_z
-    #                 ])
-    #             new_nodes = shifted_nodes # Update reference used later
-    #
-    #         # Check new max Z after shift
-    #         new_max_z = np.max(new_arr, axis=0)[2] + shift_z if isinstance(new_nodes, np.ndarray) else max(n[2] for n in new_nodes)
-    #         chck_msg = f"New Mesh Max Z after alignment: {new_max_z:.6f} (Old Max Z: {old_max[2]:.6f})\n"
-    #         print(chck_msg)
-    #
-    #     except Exception as e:
-    #         print(f"Warning: Failed to align mesh: {e}")
-
-    # FIX: Invert Elements (Winding) if requested (Hack for Negative Jacobian)
-    invert_hex8 = False
-    if invert_hex8 and elem_type == "hex8" and len(new_elements) > 0:
-        print("Inverting Hex8 elements (Winding Fix)...")
-        for i in range(len(new_elements)):
-            e = new_elements[i]
-            if len(e) == 8:
-                # Permute: 0,1,2,3 -> 0,3,2,1 (Swap 1 and 3)
-                #          4,5,6,7 -> 4,7,6,5 (Swap 5 and 7)
-                new_elements[i] = [e[0], e[3], e[2], e[1], e[4], e[7], e[6], e[5]]
+    print(f"Removed {len(old_node_ids)} old nodes from {part_name}.")
 
     # 3. Find target Elements section
     target_elems_node = None
-    # Try finding by name first
     for elems_node in mesh_section.findall("Elements"):
         if elems_node.get("name") == part_name:
             target_elems_node = elems_node
             break
 
     if target_elems_node is None:
-        # Strategy: Iterate all Element blocks, check if they reference the old_node_ids.
         for elems_node in mesh_section.findall("Elements"):
             is_match = False
-            for child in elems_node.iter():
+            for child in elems_node:
                 if child.text:
                     try:
                         ids = [int(x) for x in child.text.replace(",", " ").split()]
@@ -255,156 +338,117 @@ def replace_mesh(tree, new_nodes, new_elements, part_name, elem_type="hex8"):
                 )
                 break
 
+    old_elems_attrib = None
+    old_elems_tail = None
     if target_elems_node is not None:
-        target_elems_node.set("type", elem_type)
+        old_elems_attrib = dict(target_elems_node.attrib)
+        old_elems_tail = target_elems_node.tail
+        mesh_section.remove(target_elems_node)
         print(f"Updated Element block type to '{elem_type}'.")
-        for child in list(target_elems_node):
-            target_elems_node.remove(child)
         print("Removed old elements.")
-
-        # Move to correct position
-        try:
-            mesh_section.remove(target_elems_node)
-            elem_idx = find_insert_index(mesh_section, "Elements")
-            mesh_section.insert(elem_idx, target_elems_node)
-            print(f"Moved Elements block to index {elem_idx} of <Mesh> section.")
-        except ValueError:
-            pass
     else:
         print("Creating new <Elements> block.")
-        elem_idx = find_insert_index(mesh_section, "Elements")
-        target_elems_node = ET.Element("Elements")  # Create detached first
-        target_elems_node.set("type", elem_type)
-        target_elems_node.set("name", part_name)
-        mesh_section.insert(elem_idx, target_elems_node)
 
-    # 4. Calculate new IDs using gap finding
+    # 4. Calculate new IDs using remaining (non-replaced) mesh sections
     start_node_id = find_available_start_id(tree, len(new_nodes), "node")
     start_elem_id = find_available_start_id(tree, len(new_elements), "elem")
-
     print(
         f"Renumbering: Nodes start at {start_node_id}, Elements start at {start_elem_id}"
     )
 
-    # 5. Insert New Nodes
-    nodes_mapping = {}  # local_idx -> global_id
-    if len(new_nodes) > 0:
-        target_nodes_node.text = "\n\t\t\t"
+    new_nodes_arr = np.asarray(new_nodes, dtype=np.float64)
+    n_new_nodes = len(new_nodes_arr)
 
-    for i, node in enumerate(new_nodes):
-        global_id = start_node_id + i
-        nodes_mapping[i] = global_id
+    # 5. Build and insert New Nodes in bulk
+    new_nodes_elem = _build_nodes_xml_element(
+        part_name,
+        new_nodes_arr,
+        start_node_id,
+        attrib=old_nodes_attrib,
+        tail=old_nodes_tail,
+    )
+    node_idx = _find_insert_index(mesh_section, "Nodes")
+    mesh_section.insert(node_idx, new_nodes_elem)
+    print(f"Moved <Nodes name='{part_name}'> to index {node_idx} of <Mesh> section.")
 
-        node_elem = ET.SubElement(target_nodes_node, "node")
-        x, y, z = node
-        node_elem.text = f"{x:e},{y:e},{z:e}"
-        node_elem.set("id", str(global_id))
-        node_elem.tail = "\n\t\t\t"
+    # 6. Build and insert New Elements in bulk
+    new_elems_elem = _build_elements_xml_element(
+        part_name,
+        elem_type,
+        new_elements,
+        start_elem_id,
+        start_node_id,
+        attrib=old_elems_attrib,
+        tail=old_elems_tail,
+    )
+    elem_idx = _find_insert_index(mesh_section, "Elements")
+    mesh_section.insert(elem_idx, new_elems_elem)
+    print(f"Moved Elements block to index {elem_idx} of <Mesh> section.")
 
-    if len(target_nodes_node) > 0:
-        target_nodes_node[-1].tail = "\n\t\t"
-
-    # 6. Insert New Elements
-    if len(new_elements) > 0:
-        target_elems_node.text = "\n\t\t\t"
-
-    for i, connectivity in enumerate(new_elements):
-        global_eid = start_elem_id + i
-
-        elem_elem = ET.SubElement(target_elems_node, "elem")
-        elem_elem.set("id", str(global_eid))
-
-        # Convert local node indices to global IDs
-        global_node_ids = [nodes_mapping[idx] for idx in connectivity]
-
-        elem_elem.text = ",".join(map(str, global_node_ids))
-        elem_elem.tail = "\n\t\t\t"
-
-    if len(target_elems_node) > 0:
-        target_elems_node[-1].tail = "\n\t\t"
+    nodes_mapping = {i: start_node_id + i for i in range(n_new_nodes)}
 
     # 7. Reconstruct Sets (NodeSets, Surfaces)
+    reconstructed_nodeset_names = set()
+    reconstructed_surface_names = set()
+
     if reconstructor:
         print("Reconstructing sets...")
         try:
-            new_nodes_arr = np.array(new_nodes)
             reconstructed_data = reconstructor.reconstruct(new_nodes_arr, new_elements)
 
-            # Update XML NodeSets
+            # Index existing NodeSets and Surfaces by name for O(1) lookup
+            existing_nodesets = {
+                ns.get("name"): ns for ns in mesh_section.findall("NodeSet")
+            }
+            existing_surfaces = {
+                s.get("name"): s for s in mesh_section.findall("Surface")
+            }
+
+            # Update XML NodeSets in bulk
             for name, node_indices in reconstructed_data.get("NodeSet", {}).items():
-                target_set = None
-                for ns in mesh_section.findall("NodeSet"):
-                    if ns.get("name") == name:
-                        target_set = ns
-                        break
-
-                if target_set is None:
+                reconstructed_nodeset_names.add(name)
+                old_ns = existing_nodesets.get(name)
+                if old_ns is not None:
+                    ns_idx = mesh_section.index(old_ns)
+                    new_ns = _build_nodeset_xml_element(
+                        name,
+                        node_indices,
+                        start_node_id,
+                        n_new_nodes,
+                        attrib=old_ns.attrib,
+                        tail=old_ns.tail,
+                    )
+                    mesh_section[ns_idx] = new_ns
+                else:
                     print(f"Creating new NodeSet: {name}")
-                    target_set = ET.SubElement(mesh_section, "NodeSet")
-                    target_set.set("name", name)
-                else:
-                    for child in list(target_set):
-                        target_set.remove(child)
+                    new_ns = _build_nodeset_xml_element(
+                        name, node_indices, start_node_id, n_new_nodes
+                    )
+                    mesh_section.append(new_ns)
 
-                if node_indices:
-                    target_set.text = "\n\t\t\t"
-                    for i, n_idx in enumerate(node_indices):
-                        if n_idx in nodes_mapping:
-                            gid = nodes_mapping[n_idx]
-                            n_elem = ET.SubElement(target_set, "node")
-                            n_elem.set("id", str(gid))
-                            n_elem.tail = "\n\t\t\t"
-                    if len(target_set) > 0:
-                        target_set[-1].tail = "\n\t\t"
-
-            # Surfaces
-
-            surface_elem_start = start_elem_id + len(new_elements)
-            current_surf_id = surface_elem_start
-
+            # Update XML Surfaces in bulk
+            current_surf_id = start_elem_id + len(new_elements)
             for name, faces in reconstructed_data.get("Surface", {}).items():
-                target_surf = None
-                for s in mesh_section.findall("Surface"):
-                    if s.get("name") == name:
-                        target_surf = s
-                        break
-
-                if target_surf is None:
-                    print(f"Creating new Surface: {name}")
-                    target_surf = ET.SubElement(mesh_section, "Surface")
-                    target_surf.set("name", name)
+                reconstructed_surface_names.add(name)
+                old_s = existing_surfaces.get(name)
+                if old_s is not None:
+                    s_idx = mesh_section.index(old_s)
+                    new_s, current_surf_id = _build_surface_xml_element(
+                        name,
+                        faces,
+                        current_surf_id,
+                        start_node_id,
+                        n_new_nodes,
+                        attrib=old_s.attrib,
+                        tail=old_s.tail,
+                    )
+                    mesh_section[s_idx] = new_s
                 else:
-                    for child in list(target_surf):
-                        target_surf.remove(child)
-
-                if faces:
-                    target_surf.text = "\n\t\t\t"
-                    for face_conn in faces:
-                        try:
-                            global_nids = [str(nodes_mapping[i]) for i in face_conn]
-                        except KeyError:
-                            continue
-
-                        count = len(global_nids)
-                        if count == 4:
-                            tag = "quad4"
-                        elif count == 3:
-                            tag = "tri3"
-                        elif count == 8:
-                            tag = "quad8"
-                        elif count == 6:
-                            tag = "tri6"
-                        else:
-                            # Fallback or error?
-                            tag = "quad4"
-
-                        se = ET.SubElement(target_surf, tag)
-                        se.set("id", str(current_surf_id))
-                        se.text = ",".join(global_nids)
-                        se.tail = "\n\t\t\t"
-                        current_surf_id += 1
-                    if len(target_surf) > 0:
-                        target_surf[-1].tail = "\n\t\t"
+                    print(f"Creating new Surface: {name}")
+                    new_s, current_surf_id = _build_surface_xml_element(
+                        name, faces, current_surf_id, start_node_id, n_new_nodes
+                    )
+                    mesh_section.append(new_s)
 
             print(
                 f"Reconstructed {len(reconstructed_data.get('NodeSet', {}))} NodeSets and {len(reconstructed_data.get('Surface', {}))} Surfaces."
@@ -416,71 +460,87 @@ def replace_mesh(tree, new_nodes, new_elements, part_name, elem_type="hex8"):
 
             traceback.print_exc()
 
-    # 8. CLEANUP ORPHANS
-    cleanup_orphans(tree, old_node_ids)
+    # 8. CLEANUP ORPHANS (skip already-reconstructed sets)
+    cleanup_orphans(
+        tree,
+        old_node_ids,
+        skip_nodesets=reconstructed_nodeset_names,
+        skip_surfaces=reconstructed_surface_names,
+    )
 
-    # Get max Z for adjustment
-    if isinstance(new_nodes, np.ndarray):
-        new_max_z = np.max(new_nodes, axis=0)[2]
-    else:
-        new_max_z = max(n[2] for n in new_nodes) if new_nodes else 0.0
-
+    new_max_z = float(np.max(new_nodes_arr[:, 2])) if n_new_nodes > 0 else 0.0
     return nodes_mapping, new_max_z
 
 
-def cleanup_orphans(tree, deleted_node_ids):
+def cleanup_orphans(tree, deleted_node_ids, skip_nodesets=None, skip_surfaces=None):
     """
     Removes NodeSets, Surfaces, and ElementSets that reference deleted IDs.
     Also removes Boundary, Contact, Load, etc. that reference the removed Sets.
     """
+    if not deleted_node_ids:
+        return
+
     root = tree.getroot()
     mesh = root.find("Mesh")
     if mesh is None:
         return
 
+    skip_nodesets = skip_nodesets or set()
+    skip_surfaces = skip_surfaces or set()
     removed_set_names = set()
 
     # 1. Check NodeSets
     for nodeset in mesh.findall("NodeSet"):
+        name = nodeset.get("name")
+        if name in skip_nodesets:
+            continue
         should_remove = False
-        for n in nodeset.findall("node"):
-            try:
-                if int(n.get("id")) in deleted_node_ids:
-                    should_remove = True
-                    break
-            except (TypeError, ValueError):
-                pass
-
-        if should_remove:
-            name = nodeset.get("name")
-            print(f"Removing orphaned NodeSet: {name}")
-            removed_set_names.add(name)
-            mesh.remove(nodeset)
-
-    # 2. Check Surfaces
-    for surface in mesh.findall("Surface"):
-        should_remove = False
-        for elem in surface:
-            if elem.text:
+        for n in nodeset:
+            if n.tag != "node":
+                continue
+            id_str = n.get("id")
+            if id_str:
                 try:
-                    nids = [int(x) for x in elem.text.replace(",", " ").split()]
-                    if any(nid in deleted_node_ids for nid in nids):
+                    if int(id_str) in deleted_node_ids:
                         should_remove = True
                         break
                 except ValueError:
                     pass
 
         if should_remove:
-            name = surface.get("name")
+            print(f"Removing orphaned NodeSet: {name}")
+            removed_set_names.add(name)
+            mesh.remove(nodeset)
+
+    # 2. Check Surfaces
+    for surface in mesh.findall("Surface"):
+        name = surface.get("name")
+        if name in skip_surfaces:
+            continue
+        should_remove = False
+        for elem in surface:
+            txt = elem.text
+            if txt:
+                try:
+                    if any(int(x) in deleted_node_ids for x in txt.replace(",", " ").split()):
+                        should_remove = True
+                        break
+                except ValueError:
+                    pass
+
+        if should_remove:
             print(f"Removing orphaned Surface: {name}")
             removed_set_names.add(name)
             mesh.remove(surface)
+
+    if not removed_set_names:
+        return
 
     # 3. Check SurfacePairs
     for sp in mesh.findall("SurfacePair"):
         should_remove = False
         for child in sp:
-            if child.tag in ["primary", "secondary"]:
+            if child.tag in ("primary", "secondary"):
                 if child.text and child.text.strip() in removed_set_names:
                     should_remove = True
                     print(
@@ -495,7 +555,7 @@ def cleanup_orphans(tree, deleted_node_ids):
             mesh.remove(sp)
 
     # 4. Cleanup References
-    tags_to_check = [
+    tags_to_check = (
         "Boundary",
         "Loads",
         "Contact",
@@ -503,8 +563,9 @@ def cleanup_orphans(tree, deleted_node_ids):
         "Rigid",
         "Constraints",
         "MeshAdaptor",
-        "Step",
-    ]
+    )
+    ref_attribs = ("node_set", "surface", "elem_set", "pair", "surface_pair")
+    ref_subtags = frozenset({"primary", "secondary", "surface", "node_set", "rb"})
 
     def is_invalid_ref(value):
         if not value:
@@ -516,9 +577,9 @@ def cleanup_orphans(tree, deleted_node_ids):
         children_to_remove = []
         for child in element:
             should_remove_child = False
-            for attrib in ["node_set", "surface", "elem_set", "pair", "surface_pair"]:
+            for attrib in ref_attribs:
                 val = child.get(attrib)
-                if is_invalid_ref(val):
+                if val and is_invalid_ref(val):
                     should_remove_child = True
                     print(
                         f"Removing invalidated item (attribute ref): tag='{child.tag}', name='{child.get('name')}', invalid_ref='{val}'"
@@ -527,19 +588,12 @@ def cleanup_orphans(tree, deleted_node_ids):
 
             if not should_remove_child:
                 for sub in child:
-                    if sub.text and is_invalid_ref(sub.text.strip()):
-                        if sub.tag in [
-                            "primary",
-                            "secondary",
-                            "surface",
-                            "node_set",
-                            "rb",
-                        ]:
-                            should_remove_child = True
-                            print(
-                                f"Removing invalidated item (child text ref): tag='{child.tag}', name='{child.get('name')}', invalid_ref='{sub.text.strip()}'"
-                            )
-                            break
+                    if sub.tag in ref_subtags and sub.text and is_invalid_ref(sub.text.strip()):
+                        should_remove_child = True
+                        print(
+                            f"Removing invalidated item (child text ref): tag='{child.tag}', name='{child.get('name')}', invalid_ref='{sub.text.strip()}'"
+                        )
+                        break
 
             if should_remove_child:
                 children_to_remove.append(child)
@@ -562,7 +616,6 @@ def cleanup_orphans(tree, deleted_node_ids):
 
 
 def save_file(tree, output_path):
-    # Using pretty_print=False because we manually added newlines
     tree.write(
         output_path, encoding="ISO-8859-1", xml_declaration=True, pretty_print=False
     )
@@ -587,7 +640,7 @@ def adjust_keycap_height(tree, rubber_max_z, ref_z=2.65):
 
     keycap_nodes = None
     for nodes in mesh.findall("Nodes"):
-        if nodes.get("name") in ["KEYCAP", "KEYCAP_OBJ"]:
+        if nodes.get("name") in ("KEYCAP", "KEYCAP_OBJ"):
             keycap_nodes = nodes
             break
 
@@ -596,16 +649,15 @@ def adjust_keycap_height(tree, rubber_max_z, ref_z=2.65):
         return
 
     count = 0
-    for node in keycap_nodes.findall("node"):
-        if node.text:
+    for node in keycap_nodes:
+        if node.tag != "node":
+            continue
+        txt = node.text
+        if txt:
             try:
-                coords = [
-                    float(x) for x in node.text.strip().replace("\t", "").split(",")
-                ]
-                # Shift Z
-                coords[2] += shift_val
-                # Write back
-                node.text = f"{coords[0]:e},{coords[1]:e},{coords[2]:e}"
+                p0, p1, p2 = txt.split(",")
+                z = float(p2) + shift_val
+                node.text = f"{float(p0):e},{float(p1):e},{z:e}"
                 count += 1
             except ValueError:
                 pass
@@ -623,28 +675,13 @@ def override_rigid_bc(tree, push_dist):
     print(f"Overriding KEYCAP_PUSH value to: {push_dist}")
     root = tree.getroot()
 
-    # Locate <rigid_bc name="KEYCAP_PUSH">
     target_bc = None
-
-    # Search within specialized sections or Step
-    # Usually in <Boundary> or top level <Rigid>
-    # FEBio4 often puts rigid constraints in <Rigid> or <boundary> inside <Step>
-
-    # Helper to search recursively
-    # ... (end of override_rigid_bc) ...
     for elem in root.iter("rigid_bc"):
         if elem.get("name") == "KEYCAP_PUSH":
             target_bc = elem
             break
 
     if target_bc is not None:
-        # Check type
-        if target_bc.get("type") == "rigid_fixed":
-            # For fixed, we might not have 'value'?
-            # Actually user wants to PUSH. usually type='prescribed_displacement' or rigid_displacement
-            pass
-
-        # Look for <value> child
         val_node = target_bc.find("value")
         if val_node is not None:
             print(f"Updated KEYCAP_PUSH: {val_node.text} -> {push_dist}")
@@ -655,23 +692,28 @@ def override_rigid_bc(tree, push_dist):
         print("Warning: Rigid BC 'KEYCAP_PUSH' not found.")
 
 
-def override_control_params(tree, time_steps=None):
+def override_control_params(
+    tree,
+    time_steps=None,
+    *,
+    dtol=None,
+    etol=None,
+    max_ups=None,
+    aggressiveness=None,
+    opt_iter=None,
+):
     """
-    Overrides Control parameters like time_steps.
+    Overrides Control and optional solver/time_stepper parameters in the FEBio XML tree.
     """
-    if time_steps is None:
+    if all(v is None for v in (time_steps, dtol, etol, max_ups, aggressiveness, opt_iter)):
         return
 
-    print(f"Overriding time_steps to: {time_steps}")
     root = tree.getroot()
 
-    # Locate Control. Might be at root or under Step.
     control = root.find("Control")
     if control is None:
-        # Search first Step
         step_container = root.find("Step")
         if step_container is not None:
-            # Inside Step container there are <step> elements
             for sub in step_container.findall("step"):
                 c = sub.find("Control")
                 if c is not None:
@@ -679,17 +721,45 @@ def override_control_params(tree, time_steps=None):
                     break
 
     if control is None:
-        # Try direct search
         control = root.find(".//Control")
 
     if control is None:
-        print("Warning: <Control> section not found. Cannot update time_steps.")
+        print("Warning: <Control> section not found. Cannot update control parameters.")
         return
 
-    # Update time_steps
-    ts_node = control.find("time_steps")
-    if ts_node is not None:
-        print(f"Updated time_steps: {ts_node.text} -> {time_steps}")
-        ts_node.text = str(int(time_steps))
-    else:
-        print("Warning: <time_steps> tag not found in Control. Skipping.")
+    def _update_tag(parent, tag_name, value):
+        node = parent.find(tag_name)
+        if node is not None:
+            print(f"Updated {tag_name}: {node.text} -> {value}")
+            node.text = str(value)
+        else:
+            node = ET.SubElement(parent, tag_name)
+            node.text = str(value)
+            print(f"Added {tag_name}: {value}")
+
+    if time_steps is not None:
+        print(f"Overriding time_steps to: {time_steps}")
+        ts_node = control.find("time_steps")
+        if ts_node is not None:
+            print(f"Updated time_steps: {ts_node.text} -> {time_steps}")
+            ts_node.text = str(int(time_steps))
+        else:
+            print("Warning: <time_steps> tag not found in Control. Skipping.")
+
+    # Optional nonlinear solver convergence tuning (FEBio 4.0 <solver> block)
+    solver = control.find("solver")
+    if solver is not None:
+        if dtol is not None:
+            _update_tag(solver, "dtol", float(dtol))
+        if etol is not None:
+            _update_tag(solver, "etol", float(etol))
+        if max_ups is not None:
+            _update_tag(solver, "max_ups", int(max_ups))
+
+    # Optional time_stepper tuning
+    time_stepper = control.find("time_stepper")
+    if time_stepper is not None:
+        if aggressiveness is not None:
+            _update_tag(time_stepper, "aggressiveness", int(aggressiveness))
+        if opt_iter is not None:
+            _update_tag(time_stepper, "opt_iter", int(opt_iter))

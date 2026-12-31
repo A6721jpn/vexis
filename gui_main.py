@@ -196,9 +196,8 @@ def main():
         # When main window is ready
         window.show()
 
-        # Fix: Delay splash finish to ensure window is fully painted and responsive
-        # Wait 500ms after the event loop starts processing the show event
-        QTimer.singleShot(700, lambda: splash.finish(window))
+        # Short delay after show() so window paints cleanly without holding startup
+        QTimer.singleShot(150, lambda: splash.finish(window))
 
     except Exception as e:
         print(f"CRASH: {e}")

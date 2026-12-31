@@ -16,7 +16,6 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QCheckBox,
 )
-from pyvistaqt import QtInteractor
 
 # Matplotlib Qt backend for embedded graphs
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -37,15 +36,24 @@ class XpltLoaderThread(QThread):
 
     def run(self):
         try:
+            if self.isInterruptionRequested():
+                return
             self.progress.emit("Reading file...")
             loader = WaffleironLoader(self.xplt_path)
+            if self.isInterruptionRequested():
+                return
             self.finished.emit(loader, "")
         except Exception as e:
-            self.finished.emit(None, str(e))
+            if not self.isInterruptionRequested():
+                self.finished.emit(None, str(e))
 
 
 class ScalarRangeThread(QThread):
-    """Background thread for computing global scalar range across all steps."""
+    """
+    Background thread for computing global scalar range across all steps.
+    Reuses loader.get_point_scalar() so every computed step scalar is cached
+    for instant slider scrubbing afterward.
+    """
 
     finished = Signal(str, str, object)  # scalar_name, assoc, (min,max)|None
 
@@ -56,48 +64,34 @@ class ScalarRangeThread(QThread):
         self.scalar_name = scalar_name
         self.assoc = assoc
 
-    @staticmethod
-    def _to_scalar_magnitude(values):
-        arr = np.asarray(values, dtype=float)
-        if arr.ndim == 1:
-            return arr
-        if arr.shape[0] == 0:
-            return np.asarray([], dtype=float)
-        flat = arr.reshape(arr.shape[0], -1)
-        with np.errstate(all="ignore"):
-            return np.linalg.norm(flat, axis=1)
-
     def run(self):
         gmin = np.inf
         gmax = -np.inf
         found = False
 
         for step_idx in range(self.n_steps):
-            cached = self.loader.get_cached_step(step_idx)
-            if self.assoc == "point":
-                raw = cached["point"].get(self.scalar_name)
-                if raw is None:
-                    continue
-                point_values = self._to_scalar_magnitude(raw)
-            else:
-                raw = cached["cell"].get(self.scalar_name)
-                if raw is None:
-                    continue
-                cell_values = self._to_scalar_magnitude(raw)
-                point_values = self.loader.domain_scalar_to_point(cell_values)
+            if self.isInterruptionRequested():
+                return
+            point_values = self.loader.get_point_scalar(
+                step_idx, self.scalar_name, self.assoc
+            )
+            if point_values is None or point_values.size == 0:
+                continue
 
-            finite = np.asarray(point_values, dtype=float).reshape(-1)
-            finite = finite[np.isfinite(finite)]
+            finite = point_values[np.isfinite(point_values)]
             if finite.size == 0:
                 continue
 
-            local_min = float(np.min(finite))
-            local_max = float(np.max(finite))
+            local_min = float(finite.min())
+            local_max = float(finite.max())
             if local_min < gmin:
                 gmin = local_min
             if local_max > gmax:
                 gmax = local_max
             found = True
+
+        if self.isInterruptionRequested():
+            return
 
         if not found:
             rng = None
@@ -111,7 +105,7 @@ class ScalarRangeThread(QThread):
 class ResultViewer(QWidget):
     """
     Result viewer with tabbed display:
-    - Tab 1: 3D Contour (PyVista)
+    - Tab 1: 3D Contour (PyVista, lazily initialized for fast app startup)
     - Tab 2: Graph (matplotlib)
     """
 
@@ -127,7 +121,10 @@ class ResultViewer(QWidget):
         self.temp_dir = None
 
         # Rendering state
+        self.plotter = None
         self.base_points = None
+        self._deformed_points = None
+        self._edge_points_buf = None
         self.render_mesh = None
         self.mesh_actor = None
         self.edge_actor = None
@@ -146,6 +143,9 @@ class ResultViewer(QWidget):
         self._pending_reset_cam = False
         self._pending_high_quality = True
         self._drag_update_interval_ms = 16  # ~60fps max
+        self._available_point_fields = set()
+        self._available_cell_fields = set()
+        self._graph_ax = None
 
         # Load theme
         self.theme = self._load_theme()
@@ -214,6 +214,17 @@ class ResultViewer(QWidget):
 
         return default_theme
 
+    def _ensure_plotter(self):
+        """Lazily create QtInteractor on first result view to speed up GUI startup."""
+        if self.plotter is not None:
+            return
+        from pyvistaqt import QtInteractor
+
+        self.plotter = QtInteractor(self.plotter_frame)
+        self._apply_plotter_theme()
+        self.plotter_layout.addWidget(self.plotter)
+        self.loading_overlay.raise_()
+
     def _setup_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -248,15 +259,11 @@ class ResultViewer(QWidget):
         # Tab Widget for 3D and Graph views
         self.tab_widget = QTabWidget()
 
-        # --- Tab 1: 3D Contour ---
+        # --- Tab 1: 3D Contour (plotter initialized lazily) ---
         self.plotter_frame = QFrame()
         self.plotter_layout = QVBoxLayout(self.plotter_frame)
         self.plotter_layout.setContentsMargins(0, 0, 0, 0)
         self.plotter_layout.setSpacing(0)
-
-        self.plotter = QtInteractor(self.plotter_frame)
-        self._apply_plotter_theme()
-        self.plotter_layout.addWidget(self.plotter)
 
         self.loading_overlay = QLabel(self.plotter_frame)
         self.loading_overlay.setAlignment(Qt.AlignCenter)
@@ -274,6 +281,7 @@ class ResultViewer(QWidget):
         self.graph_layout.setContentsMargins(0, 0, 0, 0)
 
         self.graph_figure = Figure(facecolor="#0B0F14")
+        self._graph_ax = self.graph_figure.add_subplot(111)
         self.graph_canvas = FigureCanvasQTAgg(self.graph_figure)
         self.graph_canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.graph_layout.addWidget(self.graph_canvas)
@@ -305,6 +313,8 @@ class ResultViewer(QWidget):
 
     def _apply_plotter_theme(self):
         """Apply theme colors to PyVista plotter."""
+        if self.plotter is None:
+            return
         bg_top = self.theme.get("background_top", "#1a1a2e")
         bg_bottom = self.theme.get("background_bottom", "#0f0f1a")
         self.plotter.set_background(bg_bottom, top=bg_top)
@@ -327,6 +337,8 @@ class ResultViewer(QWidget):
     def _reset_display_state(self):
         self._stop_range_thread()
         self.base_points = None
+        self._deformed_points = None
+        self._edge_points_buf = None
         self.render_mesh = None
         self.mesh_actor = None
         self.edge_actor = None
@@ -336,6 +348,8 @@ class ResultViewer(QWidget):
         self._active_scalar_assoc = None
         self._active_scalar_range = None
         self._global_scalar_ranges = {}
+        self._available_point_fields = set()
+        self._available_cell_fields = set()
         self._range_running_key = None
         self._range_pending_key = None
         self._is_slider_dragging = False
@@ -346,11 +360,13 @@ class ResultViewer(QWidget):
         self._render_timer.stop()
 
     def _clear_plotter(self):
-        self.plotter.clear()
-        self._apply_plotter_theme()
+        if self.plotter is not None:
+            self.plotter.clear()
+            self._apply_plotter_theme()
 
     def load_result(self, job_name, result_dir, temp_dir):
         """Load result for a job."""
+        self._ensure_plotter()
         self.current_job_name = job_name
         self.result_dir = result_dir
         self.temp_dir = temp_dir
@@ -396,14 +412,12 @@ class ResultViewer(QWidget):
         self.load_thread.start()
 
     def _show_loading_overlay(self, text):
-        """Show loading overlay with specified text."""
         self.loading_overlay.setText(text)
         self.loading_overlay.adjustSize()
         self.loading_overlay.show()
         self._update_overlay_geometry()
 
     def _hide_loading_overlay(self):
-        """Hide loading overlay."""
         self.loading_overlay.hide()
 
     def _update_graph(self, job_name):
@@ -427,23 +441,22 @@ class ResultViewer(QWidget):
         self._show_no_graph_message()
 
     def _plot_graph(self, df, title):
-        """Plot Force-Stroke graph on the embedded canvas."""
-        self.graph_figure.clear()
-        ax = self.graph_figure.add_subplot(111)
+        """Plot Force-Stroke graph reusing existing Axes and non-blocking draw_idle."""
+        ax = self._graph_ax
+        ax.clear()
+        ax.set_axis_on()
 
         ax.set_facecolor("#0B0F14")
         ax.tick_params(colors="#6F8098")
-        ax.spines["bottom"].set_color("#243244")
-        ax.spines["top"].set_color("#243244")
-        ax.spines["left"].set_color("#243244")
-        ax.spines["right"].set_color("#243244")
+        for spine in ax.spines.values():
+            spine.set_color("#243244")
         ax.xaxis.label.set_color("#EAF2FF")
         ax.yaxis.label.set_color("#EAF2FF")
         ax.title.set_color("#EAF2FF")
 
         ax.plot(
-            df["Stroke"],
-            df["Reaction_Force"],
+            df["Stroke"].to_numpy(),
+            df["Reaction_Force"].to_numpy(),
             marker="o",
             color="#2EE7FF",
             markeredgecolor="white",
@@ -459,12 +472,11 @@ class ResultViewer(QWidget):
         ax.legend(facecolor="#141E2A", edgecolor="#243244", labelcolor="#EAF2FF")
 
         self.graph_figure.tight_layout()
-        self.graph_canvas.draw()
+        self.graph_canvas.draw_idle()
 
     def _show_no_graph_message(self):
-        """Display 'no graph' message on the canvas."""
-        self.graph_figure.clear()
-        ax = self.graph_figure.add_subplot(111)
+        ax = self._graph_ax
+        ax.clear()
         ax.set_facecolor("#0B0F14")
         ax.text(
             0.5,
@@ -477,19 +489,29 @@ class ResultViewer(QWidget):
             transform=ax.transAxes,
         )
         ax.axis("off")
-        self.graph_canvas.draw()
+        self.graph_canvas.draw_idle()
 
     def _stop_loading_thread(self):
         if self.load_thread and self.load_thread.isRunning():
-            self.load_thread.terminate()
-            self.load_thread.wait()
+            self.load_thread.requestInterruption()
+            try:
+                self.load_thread.finished.disconnect(self._on_load_finished)
+            except Exception:
+                pass
+            if not self.load_thread.wait(500):
+                self.load_thread.terminate()
+                self.load_thread.wait(500)
             return True
         return False
 
     def _stop_range_thread(self):
         if self.range_thread and self.range_thread.isRunning():
-            self.range_thread.terminate()
-            self.range_thread.wait()
+            self.range_thread.requestInterruption()
+            try:
+                self.range_thread.finished.disconnect(self._on_global_scalar_range_ready)
+            except Exception:
+                pass
+            self.range_thread.wait(1000)
             self.range_thread = None
             self._range_running_key = None
             self._range_pending_key = None
@@ -523,31 +545,38 @@ class ResultViewer(QWidget):
             else:
                 self.current_step_idx = 0
 
-            self.loader.load_step_result(self.grid, self.current_step_idx)
+            step_cached = self.loader.get_cached_step(self.current_step_idx)
+            self._available_point_fields = set(step_cached["point"].keys())
+            self._available_cell_fields = set(step_cached["cell"].keys())
+
             self._update_fields()
-            self.base_points = np.array(self.grid.points, copy=True)
-            self.render_mesh = self.grid.copy(deep=True)
+            self.base_points = np.array(self.grid.points, dtype=np.float64, copy=True)
+            self._deformed_points = self.base_points.copy()
+            # Use self.grid directly as render_mesh (avoids deep copying the entire UnstructuredGrid)
+            self.render_mesh = self.grid
+
             raw_lines = self.loader.get_surface_edge_lines()
             if raw_lines.size > 0:
                 edge_pairs = raw_lines.reshape(-1, 3)[:, 1:3]
                 used_ids = np.unique(edge_pairs.reshape(-1))
 
-                remap = np.full(self.base_points.shape[0], -1, dtype=np.int64)
-                remap[used_ids] = np.arange(used_ids.shape[0], dtype=np.int64)
-                compact_pairs = remap[edge_pairs]
-
+                compact_pairs = np.searchsorted(used_ids, edge_pairs)
                 compact_lines = np.empty(compact_pairs.shape[0] * 3, dtype=np.int64)
                 compact_lines[0::3] = 2
                 compact_lines[1::3] = compact_pairs[:, 0]
                 compact_lines[2::3] = compact_pairs[:, 1]
 
                 self.surface_edge_point_ids = used_ids
-                self.surface_edge_mesh = pv.PolyData(
-                    np.array(self.base_points[self.surface_edge_point_ids], copy=True)
+                self._edge_points_buf = np.array(
+                    self.base_points[self.surface_edge_point_ids],
+                    dtype=np.float64,
+                    copy=True,
                 )
+                self.surface_edge_mesh = pv.PolyData(self._edge_points_buf)
                 self.surface_edge_mesh.lines = compact_lines
             else:
                 self.surface_edge_point_ids = None
+                self._edge_points_buf = None
                 self.surface_edge_mesh = None
             self._update_step_labels(self.current_step_idx)
 
@@ -562,24 +591,23 @@ class ResultViewer(QWidget):
 
     def _update_fields(self):
         """Populate field dropdown with available data fields."""
-        if not self.grid:
+        if not self.loader:
             return
 
         self.field_combo.blockSignals(True)
         self.field_combo.clear()
 
-        fields = []
-        for k in self.grid.point_data.keys():
-            fields.append(k)
-        for k in self.grid.cell_data.keys():
-            if k not in fields:
+        fields = list(self._available_point_fields)
+        for k in self._available_cell_fields:
+            if k not in self._available_point_fields:
                 fields.append(k)
 
         priority_order = ["displacement", "Lagrange strain", "stress", "velocity"]
         sorted_fields = []
         for pf in priority_order:
+            pf_low = pf.lower()
             for f in fields:
-                if pf.lower() in f.lower() and f not in sorted_fields:
+                if pf_low in f.lower() and f not in sorted_fields:
                     sorted_fields.append(f)
         for f in fields:
             if f not in sorted_fields:
@@ -612,7 +640,7 @@ class ResultViewer(QWidget):
         )
 
     def _on_edge_toggled(self, _checked):
-        if not self.grid:
+        if self.grid is None:
             return
         self._queue_display_update(
             step_idx=self.current_step_idx,
@@ -631,7 +659,7 @@ class ResultViewer(QWidget):
         )
 
     def on_field_changed(self, _text):
-        if not self.grid:
+        if self.grid is None:
             return
         self._queue_display_update(
             step_idx=self.current_step_idx,
@@ -685,54 +713,61 @@ class ResultViewer(QWidget):
         scalar = self.field_combo.currentText() or None
         if not scalar:
             return None, None
-        if scalar in self.grid.point_data:
+        if scalar in self._available_point_fields:
             return scalar, "point"
-        if scalar in self.grid.cell_data:
+        if scalar in self._available_cell_fields:
             return scalar, "cell"
         return None, None
 
-    def _apply_displacement_to_render_mesh(self):
+    def _apply_displacement_to_render_mesh(self, step_cached, update_edges=True):
         if self.render_mesh is None or self.base_points is None:
             return
 
-        points = self.base_points
-        if "displacement" in self.grid.point_data:
-            disp = np.asarray(self.grid.point_data["displacement"])
-            if (
-                disp.ndim == 2
-                and disp.shape[0] == self.base_points.shape[0]
-                and disp.shape[1] >= 3
-            ):
-                with np.errstate(all="ignore"):
-                    points = self.base_points + disp[:, :3]
-        self.render_mesh.points = points
-        if self.surface_edge_mesh is not None and self.surface_edge_point_ids is not None:
-            self.surface_edge_mesh.points = np.array(
-                points[self.surface_edge_point_ids],
-                copy=True,
-            )
+        disp = step_cached["point"].get("displacement")
+        if (
+            disp is not None
+            and disp.ndim == 2
+            and disp.shape[0] == self.base_points.shape[0]
+            and disp.shape[1] >= 3
+        ):
+            with np.errstate(all="ignore"):
+                np.add(self.base_points, disp[:, :3], out=self._deformed_points)
+            pts = self._deformed_points
+        else:
+            pts = self.base_points
+
+        # In-place VTK point buffer update avoids reallocating vtkPoints every slider frame
+        self.render_mesh.points[:] = pts
+        try:
+            self.render_mesh.GetPoints().Modified()
+        except Exception:
+            self.render_mesh.points = pts
+
+        if (
+            update_edges
+            and self.surface_edge_mesh is not None
+            and self.surface_edge_point_ids is not None
+        ):
+            np.take(pts, self.surface_edge_point_ids, axis=0, out=self._edge_points_buf)
+            self.surface_edge_mesh.points[:] = self._edge_points_buf
+            try:
+                self.surface_edge_mesh.GetPoints().Modified()
+            except Exception:
+                self.surface_edge_mesh.points = self._edge_points_buf
 
     def _to_scalar_magnitude(self, values):
-        """Convert scalar/vector/tensor array to 1D magnitude for stable contour coloring."""
-        arr = np.asarray(values, dtype=float)
-        if arr.ndim == 1:
-            return arr
-        if arr.shape[0] == 0:
-            return np.asarray([], dtype=float)
-        flat = arr.reshape(arr.shape[0], -1)
-        with np.errstate(all="ignore"):
-            return np.linalg.norm(flat, axis=1)
+        return WaffleironLoader._to_scalar_magnitude(values)
 
     @staticmethod
     def _finite_range(values):
-        arr = np.asarray(values, dtype=float).reshape(-1)
+        arr = np.asarray(values, dtype=np.float64).reshape(-1)
         if arr.size == 0:
             return None
         finite = arr[np.isfinite(arr)]
         if finite.size == 0:
             return None
-        vmin = float(np.min(finite))
-        vmax = float(np.max(finite))
+        vmin = float(finite.min())
+        vmax = float(finite.max())
         if vmax <= vmin:
             vmax = vmin + 1e-12
         return (vmin, vmax)
@@ -786,19 +821,13 @@ class ResultViewer(QWidget):
             self._range_pending_key = None
             self._request_global_scalar_range(next_key[0], next_key[1])
 
-    def _update_active_scalar_array(self, scalar, assoc):
+    def _update_active_scalar_array(self, step_idx, scalar, assoc):
         if not scalar or not assoc:
             return False
 
-        if assoc == "point":
-            if scalar not in self.grid.point_data:
-                return False
-            point_values = self._to_scalar_magnitude(self.grid.point_data[scalar])
-        else:
-            if scalar not in self.grid.cell_data:
-                return False
-            cell_values = self._to_scalar_magnitude(self.grid.cell_data[scalar])
-            point_values = self.loader.domain_scalar_to_point(cell_values)
+        point_values = self.loader.get_point_scalar(step_idx, scalar, assoc)
+        if point_values is None:
+            return False
 
         self.render_mesh.point_data["_active_scalar"] = point_values
         self.render_mesh.set_active_scalars("_active_scalar", preference="point")
@@ -869,8 +898,7 @@ class ResultViewer(QWidget):
     def _update_surface_edge_actor(self, show_edges):
         if not show_edges or self.surface_edge_mesh is None:
             if self.edge_actor is not None:
-                self.plotter.remove_actor("result_edges", reset_camera=False, render=False)
-                self.edge_actor = None
+                self.edge_actor.SetVisibility(False)
             return
 
         if self.edge_actor is None:
@@ -894,22 +922,23 @@ class ResultViewer(QWidget):
                 self.edge_actor.GetProperty().SetVertexVisibility(0)
             except Exception:
                 pass
+        else:
+            self.edge_actor.SetVisibility(True)
 
     def _update_display(self, reset_cam=False, high_quality=True):
-        """Update 3D display with current step and field."""
+        """Update 3D display with current step and field (zero redundant variable copies)."""
         if not self.loader or self.grid is None:
             return
 
         try:
-            self.loader.load_step_result(self.grid, self.current_step_idx)
+            step_cached = self.loader.get_cached_step(self.current_step_idx)
             self._update_step_labels(self.current_step_idx)
 
-            if self.render_mesh is None:
-                self.render_mesh = self.grid.copy(deep=True)
-
-            self._apply_displacement_to_render_mesh()
-            scalar, assoc = self._resolve_scalar()
             show_edges = bool(self.edge_checkbox.isChecked()) and high_quality
+            self._apply_displacement_to_render_mesh(
+                step_cached, update_edges=show_edges
+            )
+            scalar, assoc = self._resolve_scalar()
 
             rebuild_actor = (
                 self.mesh_actor is None
@@ -919,7 +948,9 @@ class ResultViewer(QWidget):
 
             has_scalar = False
             if scalar and assoc:
-                has_scalar = self._update_active_scalar_array(scalar, assoc)
+                has_scalar = self._update_active_scalar_array(
+                    self.current_step_idx, scalar, assoc
+                )
 
             if not has_scalar:
                 rebuild_actor = rebuild_actor or (self._active_scalar_name is not None)
@@ -946,7 +977,8 @@ class ResultViewer(QWidget):
         self._stop_loading_thread()
         self._stop_range_thread()
         self._render_timer.stop()
-        try:
-            self.plotter.close()
-        except Exception:
-            pass
+        if self.plotter is not None:
+            try:
+                self.plotter.close()
+            except Exception:
+                pass
